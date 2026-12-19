@@ -24,6 +24,9 @@ class Config:
         default_factory=lambda: os.getenv("GEMINI_VERIFY_MODEL", "gemini-3.5-flash-lite").strip()
         or "gemini-3.5-flash-lite"
     )
+    grounder_provider: str = field(
+        default_factory=lambda: os.getenv("GROUNDER_PROVIDER", "gemini").strip().lower() or "gemini"
+    )
     nvidia_api_key: str = field(default_factory=lambda: os.getenv("NVIDIA_API_KEY", "").strip())
     nvidia_base_url: str = field(
         default_factory=lambda: os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1/chat/completions").strip()

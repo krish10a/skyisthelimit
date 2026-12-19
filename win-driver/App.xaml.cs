@@ -99,7 +99,7 @@ public partial class App : System.Windows.Application
                         show_reticles = showReticles,
                         echo_gate = echoGate,
                     });
-                _pillWindow.QuitRequested += () => Dispatcher.InvokeShutdown();
+                _pillWindow.QuitRequested += () => _ = InitiateUserQuitAsync();
             }
 
             _wsServer.Start();
@@ -129,7 +129,7 @@ public partial class App : System.Windows.Application
                 _ = _wsServer.BroadcastEventAsync("ui.voice_toggle", new { source = "tray" });
         });
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit WinSkydive", null, (_, _) => Dispatcher.InvokeShutdown());
+        menu.Items.Add("Exit WinSkydive", null, (_, _) => _ = InitiateUserQuitAsync());
 
         _trayIcon = new NotifyIcon
         {
@@ -139,6 +139,20 @@ public partial class App : System.Windows.Application
             Visible = true,
         };
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(() => _pillWindow?.ToggleExpand());
+    }
+
+    private async Task InitiateUserQuitAsync()
+    {
+        if (_wsServer is not null)
+        {
+            try
+            {
+                await _wsServer.BroadcastEventAsync("driver.shutdown", new { reason = "user_quit" }).ConfigureAwait(false);
+                await Task.Delay(120).ConfigureAwait(false);
+            }
+            catch { }
+        }
+        Dispatcher.InvokeShutdown();
     }
 
     protected override void OnExit(ExitEventArgs e)

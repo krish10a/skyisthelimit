@@ -59,7 +59,7 @@ async def test_redacted_screen_blocks_grounding() -> None:
 
 
 async def test_nvidia_error_falls_back_to_gemini() -> None:
-    cfg = Config(nvidia_api_key="nvapi-test", gemini_api_key="gm-test")
+    cfg = Config(grounder_provider="nvidia", nvidia_api_key="nvapi-test", gemini_api_key="gm-test")
     g = VisionGrounder(cfg)
     fake_gemini = GroundingResult(found=True, x=500, y=500, phys_x=500, phys_y=500, provider="gemini:gemini-3.8-flash")
     with (

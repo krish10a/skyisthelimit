@@ -4,6 +4,7 @@ import base64
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -56,13 +57,6 @@ def project_norm_to_physical(norm_x: float, norm_y: float, capture_rect: dict[st
 
 
 def parse_grounding_payload(raw_text: str, capture_rect: dict[str, Any], provider: str) -> GroundingResult:
-    """
-    Robustly parse:
-      - Strict JSON {"found": true, "x": 500, "y": 300, ...}
-      - JSON with box/bbox [x1, y1, x2, y2] or point [x, y]
-      - Bare [x, y] or [x1, y1, x2, y2] arrays
-    Clamps coordinates to [0, 1000] and projects to physical pixels.
-    """
     text = (raw_text or "").strip()
     m = _JSON_BLOCK_RE.search(text)
     if m:
@@ -129,16 +123,54 @@ def parse_grounding_payload(raw_text: str, capture_rect: dict[str, Any], provide
     return GroundingResult(found=False, provider=provider, reason="UNPARSEABLE_RESPONSE")
 
 
+class _ProviderCircuitBreaker:
+    """Skips a provider for cooldown_s after max_failures consecutive errors/timeouts."""
+
+    def __init__(self, max_failures: int = 2, cooldown_s: float = 300.0) -> None:
+        self.max_failures = max_failures
+        self.cooldown_s = cooldown_s
+        self._failures: dict[str, int] = {}
+        self._open_until: dict[str, float] = {}
+
+    def is_open(self, provider: str) -> bool:
+        until = self._open_until.get(provider, 0.0)
+        if until and time.monotonic() < until:
+            return True
+        if until:
+            self._open_until.pop(provider, None)
+            self._failures[provider] = 0
+        return False
+
+    def record_success(self, provider: str) -> None:
+        self._failures[provider] = 0
+        self._open_until.pop(provider, None)
+
+    def record_failure(self, provider: str) -> None:
+        cnt = self._failures.get(provider, 0) + 1
+        self._failures[provider] = cnt
+        if cnt >= self.max_failures:
+            self._open_until[provider] = time.monotonic() + self.cooldown_s
+            logger.warning("Circuit breaker OPEN for grounder provider=%s (cooldown=%.0fs)", provider, self.cooldown_s)
+
+
 class VisionGrounder:
     """
-    Rung 3 Specialist Pixel Grounder:
-      - Primary: NVIDIA Integrate API (qwen/qwen4-35b-a3b) when NVIDIA_API_KEY is configured
-      - Fallback: Gemini Vision (gemini-3.8-flash) with strict Pydantic structured output
+    Rung 3 Specialist Pixel Grounder (v1.2.0):
+      - Default primary: Gemini (gemini-3.5-flash-lite) — fast & 0px accurate
+      - Optional fallback: NVIDIA Integrate (qwen/qwen4-35b-a3b, 8.0s timeout)
+      - Set GROUNDER_PROVIDER=nvidia to flip order; protected by 2-strike 300s circuit breaker.
     """
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self._gemini_client: genai.Client | None = None
+        self._breaker = _ProviderCircuitBreaker(max_failures=2, cooldown_s=300.0)
+
+    def _provider_order(self) -> list[str]:
+        pref = (self.config.grounder_provider or "gemini").strip().lower()
+        if pref == "nvidia":
+            return ["nvidia", "gemini"]
+        return ["gemini", "nvidia"]
 
     async def locate_element(
         self,
@@ -151,18 +183,37 @@ class VisionGrounder:
         if redacted or not jpeg_b64:
             return GroundingResult(found=False, reason="BLOCKED_PRIVACY_WINDOW", provider="privacy_guard")
 
-        # Try NVIDIA Integrate primary if key is configured.
-        if self.config.nvidia_api_key:
-            try:
-                return await self._locate_nvidia(target_description, jpeg_b64, capture_rect)
-            except Exception as exc:
-                logger.warning("NVIDIA grounder failed (%s); falling back to %s", exc, self.config.grounder_fallback_model)
+        last_err = ""
+        for provider in self._provider_order():
+            if self._breaker.is_open(provider):
+                logger.info("Skipping grounder provider=%s (circuit breaker open)", provider)
+                continue
 
-        # Fallback to Gemini Vision (works out-of-the-box with only GEMINI_API_KEY).
-        if not self.config.gemini_api_key:
-            return GroundingResult(found=False, reason="NO_GROUNDER_API_KEY", provider="none")
+            if provider == "gemini":
+                if not self.config.gemini_api_key:
+                    continue
+                try:
+                    res = await self._locate_gemini(target_description, jpeg_b64, capture_rect)
+                    self._breaker.record_success("gemini")
+                    return res
+                except Exception as exc:
+                    self._breaker.record_failure("gemini")
+                    last_err = str(exc) or type(exc).__name__
+                    logger.warning("Gemini grounder failed (%s); trying next provider", last_err)
 
-        return await self._locate_gemini(target_description, jpeg_b64, capture_rect)
+            elif provider == "nvidia":
+                if not self.config.nvidia_api_key:
+                    continue
+                try:
+                    res = await self._locate_nvidia(target_description, jpeg_b64, capture_rect)
+                    self._breaker.record_success("nvidia")
+                    return res
+                except Exception as exc:
+                    self._breaker.record_failure("nvidia")
+                    last_err = str(exc) or type(exc).__name__
+                    logger.warning("NVIDIA grounder failed (%s); trying next provider", last_err)
+
+        return GroundingResult(found=False, reason=last_err or "NO_GROUNDER_AVAILABLE", provider="none")
 
     async def _locate_nvidia(
         self,
@@ -196,16 +247,16 @@ class VisionGrounder:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            t0 = __import__("time").perf_counter()
+        t0 = time.perf_counter()
+        async with httpx.AsyncClient(timeout=8.0) as client:
             resp = await client.post(self.config.nvidia_base_url, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
-            elapsed_ms = (__import__("time").perf_counter() - t0) * 1000
-            content = data["choices"][0]["message"]["content"]
-            provider = f"nvidia:{self.config.nvidia_grounder_model}"
-            logger.info("Rung 3 grounder provider=%s elapsed_ms=%.0f", provider, elapsed_ms)
-            return parse_grounding_payload(content, capture_rect, provider=provider)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        content = data["choices"][0]["message"]["content"]
+        provider = f"nvidia:{self.config.nvidia_grounder_model}"
+        logger.info("Rung 3 grounder provider=%s elapsed_ms=%.0f", provider, elapsed_ms)
+        return parse_grounding_payload(content, capture_rect, provider=provider)
 
     async def _locate_gemini(
         self,
@@ -221,6 +272,7 @@ class VisionGrounder:
             "Use normalized 0..1000 coordinates relative to the image width and height."
         )
         image_bytes = base64.b64decode(jpeg_b64)
+        t0 = time.perf_counter()
         resp = await self._gemini_client.aio.models.generate_content(
             model=self.config.grounder_fallback_model,
             contents=[
@@ -229,19 +281,19 @@ class VisionGrounder:
             ],
             config=types.GenerateContentConfig(
                 temperature=0.0,
+                max_output_tokens=256,
                 response_mime_type="application/json",
                 response_schema=_GeminiGroundingSchema,
             ),
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        provider = f"gemini:{self.config.grounder_fallback_model}"
+        logger.info("Rung 3 grounder provider=%s elapsed_ms=%.0f", provider, elapsed_ms)
         if not resp.text:
-            return GroundingResult(found=False, reason="EMPTY_GEMINI_RESPONSE", provider=self.config.grounder_fallback_model)
+            return GroundingResult(found=False, reason="EMPTY_GEMINI_RESPONSE", provider=provider)
         parsed = _GeminiGroundingSchema.model_validate_json(resp.text)
         if not parsed.found:
-            return GroundingResult(
-                found=False,
-                reason=parsed.reason or "NOT_FOUND",
-                provider=f"gemini:{self.config.grounder_fallback_model}",
-            )
+            return GroundingResult(found=False, reason=parsed.reason or "NOT_FOUND", provider=provider)
         px, py = project_norm_to_physical(parsed.x, parsed.y, capture_rect)
         return GroundingResult(
             found=True,
@@ -251,5 +303,5 @@ class VisionGrounder:
             phys_y=py,
             confidence=parsed.confidence,
             label=parsed.label,
-            provider=f"gemini:{self.config.grounder_fallback_model}",
+            provider=provider,
         )

@@ -52,6 +52,7 @@ class AgentHub:
         self.echo_gate: bool = config.voice_echo_gate
 
         self.abort_event = asyncio.Event()
+        self.shutdown_event = asyncio.Event()
         self._review_futures: dict[str, asyncio.Future[bool]] = {}
         self._active_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -158,6 +159,11 @@ class AgentHub:
                     fut.set_result(False)
             asyncio.create_task(self._safe_overlay_clear())
             asyncio.create_task(self._safe_ui_state("idle", "Paused — you took control", None))
+        elif event == "driver.shutdown":
+            reason = str(data.get("reason") or "user_quit")
+            logger.info("WinDriver requested clean shutdown (%s)", reason)
+            self.abort_event.set()
+            self.shutdown_event.set()
         elif event == "user.abort":
             source = str(data.get("source") or "unknown")
             logger.warning("Abort received from %s", source)
@@ -381,29 +387,32 @@ class AgentHub:
         await self.browser.stop()
 
 
-async def main() -> None:
+async def main() -> int:
+    log_dir = Path.home() / "AppData" / "Local" / "WinSkydive" / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.FileHandler(log_dir / "daemon_boot.log", encoding="utf-8")],
     )
     config = load_config()
     hub = AgentHub(config, cli_confirm_fallback=False)
-    wd_status = await hub.start()
-    print("=" * 64)
-    print(" WinSkydive v1.0 Daemon (Pill + Voice + Live Screen)")
-    print(f" [WinDriver: {wd_status}]")
-    print(f" [BrowserExt: ws://{config.browser_ws_host}:{hub.browser.port}]")
-    print(f" [Voice: {hub.voice_mode} | STT={config.voice_stt_preset} (CPU)]")
-    print(f" [Gear 1: {config.gemini_live_model} | Gear 2: {config.gemini_planner_model}]")
-    print(" Hotkeys: Ctrl+Space (Pill) | Ctrl+Shift+Space (Voice) | Esc / 2×Esc (Abort)")
-    print("=" * 64)
     try:
-        await asyncio.Event().wait()
+        wd_status = await hub.start()
+    except OSError as exc:
+        logger.warning("Another daemon instance appears to be running on :%d (%s)", config.browser_ws_port, exc)
+        return 0
+
+    logger.info("WinSkydive v1.2.0 daemon ready | WinDriver=%s | port=%d", wd_status, hub.browser.port)
+    try:
+        await hub.shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         await hub.stop()
+        logger.info("WinSkydive daemon exited cleanly.")
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

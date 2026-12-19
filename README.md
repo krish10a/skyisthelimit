@@ -35,9 +35,14 @@ Fast, Windows-native, hybrid AI desktop agent designed for **low RAM/VRAM laptop
    ```
 3. **Load Chrome Extension:**
    Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → select `browser-ext\`.
-4. **Launch WinSkydive:**
-   ```powershell
-   .\scripts\dev_up.ps1
-   ```
+4. **Launch WinSkydive (Daily Driver):**
+   - **Desktop shortcut (windowless):** double-click **`WinSkydive`** on your Desktop (re-create anytime via `.\scripts\create_shortcut.ps1`).
+   - **Dev console:** run `.\scripts\dev_up.ps1`.
+   - Clicking **Quit WinSkydive** in the Pill Settings Drawer or Tray icon cleanly stops **both** `WinDriver.exe` and `daemon.py` (`driver.shutdown`).
 5. *(Optional)* **Admin-window control without UAC on boot:**
    Run `.\scripts\install_elevated_task.ps1` from an Administrator PowerShell prompt. (`ShellLauncher.cs` continues launching user apps as normal medium-integrity.)
+
+### Key Defaults (`v1.2.0`)
+- `GROUNDER_PROVIDER=gemini` (`gemini-3.5-flash-lite` primary, optional NVIDIA fallback with 2-strike `300s` circuit breaker).
+- `GEMINI_PLANNER_MODEL=gemini-3.5-flash-lite` (`~2.0s` structured planning).
+- Persistent warm `gemini-live-1` session (`~1.6s` warm turn).
