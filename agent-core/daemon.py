@@ -293,7 +293,7 @@ class AgentHub:
         except Exception:
             pass
 
-    async def request_review(self, summary: str, detail: str = "") -> bool:
+    async def request_review(self, summary: str, detail: str = "", *, timeout_s: float = 60.0) -> bool:
         review_id = f"rev_{uuid.uuid4().hex[:8]}"
         if self.windriver.is_connected:
             loop = asyncio.get_running_loop()
@@ -302,7 +302,16 @@ class AgentHub:
             try:
                 res = await self.windriver.ui_show_review(review_id, summary, detail or None, tier=2)
                 if res.get("shown"):
-                    return await asyncio.wait_for(fut, timeout=120.0)
+                    return await asyncio.wait_for(fut, timeout=timeout_s)
+            except asyncio.TimeoutError:
+                self._review_futures.pop(review_id, None)
+                logger.warning("Tier 2 review timed out after %.0fs (%s)", timeout_s, summary)
+                try:
+                    await self.windriver.ui_hide_review(review_id)
+                except Exception:
+                    pass
+                await self._safe_ui_state("idle", "Review timed out", None)
+                return False
             except Exception as exc:
                 self._review_futures.pop(review_id, None)
                 logger.warning("WPF review sheet failed (%s: %s); falling back.", type(exc).__name__, exc)

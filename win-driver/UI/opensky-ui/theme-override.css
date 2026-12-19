@@ -1,2 +1,57 @@
-/* WinSkydive Theme Override (intentionally empty by default for exact Opensky parity).
-   Override any token from tokens.css here to customize colors or fonts later. */
+/* ==========================================================================
+   WinSkydive Custom Brand Skin (Graphite + Electric Cyan)
+   Overrides ONLY color & font tokens from tokens.css / ui.css.
+   100% of Opensky's layout, dimensions, corner radii, SVG icons, waveform,
+   and cubic-bezier(0.2, 0.8, 0.2, 1) animations remain untouched.
+   To revert to raw Opensky navy defaults, comment out the rules below.
+   ========================================================================== */
+
+:root {
+  /* Typography */
+  --ui: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Code", Consolas, monospace;
+
+  /* Deep Graphite Glass Surface */
+  --color-surface-top: #181b22f5;
+  --color-surface-bottom: #111318fa;
+  --color-surface-solid: #111318;
+  --color-well: #090b0fcc;
+  --color-line: rgba(255, 255, 255, 0.10);
+  --color-fill: rgba(255, 255, 255, 0.08);
+  --color-fill-hover: rgba(255, 255, 255, 0.16);
+  --color-shadow: rgba(0, 0, 0, 0.65);
+
+  /* High-Contrast Text */
+  --color-text: #f4f7fb;
+  --color-text-2: #cbd5e1e0;
+  --color-text-3: #94a3b8c0;
+  --color-on-light: #091016;
+  --color-on-light-2: #0f172a;
+
+  /* Electric Cyan Accent */
+  --color-primary: #22d3ee;
+  --color-accent: #22d3ee;
+  --color-sky: #06b6d4;
+  --color-ice: #67e8f9;
+  --color-indigo: #0891b2;
+  --color-glow: rgba(34, 211, 238, 0.45);
+  --color-outline: rgba(34, 211, 238, 0.55);
+
+  /* Button hover tint for primary Electric Cyan */
+  --color-key-face: #67e8f9;
+  --color-key-side: #06b6d4;
+
+  /* Status Semantics */
+  --color-ok: #34d399;
+  --color-warn: #fbbf24;
+  --color-stop: #f87171;
+}
+
+.btn.pri {
+  background: var(--color-accent);
+  color: var(--color-on-light);
+}
+
+.btn.pri:hover {
+  background: var(--color-sky);
+}

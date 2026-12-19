@@ -137,6 +137,73 @@
     },
   };
 
+  // Render Opensky's exact Tier 2 confirmation card inline inside #sheet
+  // (Opensky Electron uses a separate review.html window; bar.js only shows "Waiting for you").
+  function renderReviewSheet(data) {
+    const sheet = document.getElementById("sheet");
+    const bar = document.getElementById("bar");
+    if (!sheet || !bar) return;
+
+    sheet.replaceChildren();
+    sheet.dataset.kind = "review";
+
+    const h = document.createElement("h1");
+    h.className = "sh";
+    h.textContent = String((data && data.title) || "Confirm action");
+    sheet.appendChild(h);
+
+    if (data && data.details) {
+      const p = document.createElement("p");
+      p.className = "sp2";
+      p.style.whiteSpace = "pre-wrap";
+      p.style.maxHeight = "160px";
+      p.style.overflow = "auto";
+      p.textContent = String(data.details);
+      sheet.appendChild(p);
+    }
+
+    const row = document.createElement("div");
+    row.className = "two";
+    row.style.marginTop = "12px";
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn sec";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.onclick = () => {
+      hideReviewSheet();
+      window.sky.send("next", "cancel");
+    };
+
+    const allowBtn = document.createElement("button");
+    allowBtn.type = "button";
+    allowBtn.className = "btn pri";
+    allowBtn.textContent = "Allow once";
+    allowBtn.onclick = () => {
+      hideReviewSheet();
+      window.sky.send("next", "allow");
+    };
+
+    row.appendChild(cancelBtn);
+    row.appendChild(allowBtn);
+    sheet.appendChild(row);
+    sheet.hidden = false;
+    bar.style.width = "352px";
+    requestAnimationFrame(() => {
+      const targetH = Math.max(42, bar.offsetHeight || 160);
+      window.sky.send("resize", 352, targetH);
+    });
+  }
+
+  function hideReviewSheet() {
+    const sheet = document.getElementById("sheet");
+    if (!sheet || sheet.dataset.kind !== "review") return;
+    sheet.hidden = true;
+    sheet.dataset.kind = "";
+    sheet.replaceChildren();
+    window.sky.send("resize", 240, 42);
+  }
+
   // Called from C# PillWindow via ExecuteScriptAsync
   window.__winSkydiveReceive = (msg) => {
     if (!msg || typeof msg !== "object") return;
@@ -151,11 +218,18 @@
       emit("ui", "prefs", { ...currentSettings });
       return;
     }
+    if (msg.channel === "ui" && msg.name === "review") {
+      emit("ui", "review", msg.data);
+      if (msg.data) renderReviewSheet(msg.data);
+      else hideReviewSheet();
+      return;
+    }
     if (msg.channel === "ui") {
       emit("ui", msg.name, msg.data);
       return;
     }
     if (msg.channel === "clear") {
+      hideReviewSheet();
       emit("clear");
     }
   };

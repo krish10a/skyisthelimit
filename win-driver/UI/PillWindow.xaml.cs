@@ -388,6 +388,7 @@ public partial class PillWindow : Window
         if (reviewId is not null && _activeReviewId is not null && reviewId != _activeReviewId)
             return;
         _activeReviewId = null;
+        PushToUi("ui", "review", null);
         if (_currentState == "review_sheet")
             SetState("idle");
     }
