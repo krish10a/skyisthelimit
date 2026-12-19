@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import logging
+import os
 import time
+from pathlib import Path
 from typing import Callable
 
+import numpy as np
 from google import genai
 from google.genai import types
 
@@ -12,6 +16,10 @@ from brain.tools import ToolExecutor, build_function_declarations
 from config import Config
 
 logger = logging.getLogger(__name__)
+
+SAMPLE_RATE = 16000
+CHUNK_BYTES_20MS = 640  # 320 samples * 2 bytes (int16)
+PREROLL_CHUNKS = 16     # 16 * 20 ms = 320 ms rolling pre-roll
 
 SYSTEM_INSTRUCTION = """You are WinSkydive, a fast, autonomous Windows 11 desktop copilot.
 - Chain tools autonomously without asking the user to click intermediate icons or confirm simple navigation.
@@ -35,12 +43,35 @@ def build_live_client(config: Config) -> genai.Client:
     )
 
 
-def build_live_config(mcp_bridge: object | None = None) -> types.LiveConnectConfig:
-    """Build LiveConnectConfig enforcing uppercase MINIMAL thinking and NON_BLOCKING tools."""
+def build_live_config(
+    mcp_bridge: object | None = None,
+    resume_handle: str | None = None,
+) -> types.LiveConnectConfig:
+    """
+    Build v2.0.0 LiveConnectConfig:
+      - UPPERCASE thinking_level='MINIMAL' (never thinking_budget, never proactive_audio=False)
+      - Real-time input & output audio transcription
+      - Session resumption handle + sliding-window context compression
+      - Official Hybrid VAD realtime_input_config (prefix_padding_ms=300, silence_duration_ms=420)
+    """
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
+        input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
         thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
+        session_resumption=types.SessionResumptionConfig(handle=resume_handle),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            sliding_window=types.SlidingWindow()
+        ),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(
+                disabled=False,
+                start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
+                end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+                prefix_padding_ms=300,
+                silence_duration_ms=420,
+            )
+        ),
         system_instruction=types.Content(
             parts=[types.Part.from_text(text=SYSTEM_INSTRUCTION)]
         ),
@@ -48,12 +79,82 @@ def build_live_config(mcp_bridge: object | None = None) -> types.LiveConnectConf
     )
 
 
+class HybridVadGate:
+    """
+    Local Hybrid VAD gate for zero-silence-waste uplink:
+      - Maintains a 320 ms rolling pre-roll ring buffer of raw mic audio.
+      - Never emits silence while idle.
+      - On speech onset: flushes pre-roll + streams live PCM chunks immediately.
+      - On end-of-speech (~280 ms silence after speech): emits audio_stream_end=True once!
+    """
+
+    def __init__(
+        self,
+        *,
+        speech_threshold_rms: float = 0.02,
+        end_silence_frames: int = 14,  # 14 * 20 ms = 280 ms
+        preroll_chunks: int = PREROLL_CHUNKS,
+    ) -> None:
+        self.speech_threshold_rms = speech_threshold_rms
+        self.end_silence_frames = end_silence_frames
+        self._preroll: collections.deque[bytes] = collections.deque(maxlen=preroll_chunks)
+        self._in_speech = False
+        self._silent_frames = 0
+
+    @property
+    def in_speech(self) -> bool:
+        return self._in_speech
+
+    def process(self, pcm_16k_int16: bytes, is_speech_override: bool | None = None) -> tuple[list[bytes], bool]:
+        """Returns (chunks_to_send, emit_stream_end)."""
+        if not pcm_16k_int16:
+            return [], False
+
+        if is_speech_override is not None:
+            is_speech = is_speech_override
+        else:
+            arr = np.frombuffer(pcm_16k_int16, dtype=np.int16).astype(np.float32) / 32768.0
+            rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size > 0 else 0.0
+            is_speech = rms >= self.speech_threshold_rms
+
+        if is_speech:
+            self._silent_frames = 0
+            if not self._in_speech:
+                self._in_speech = True
+                chunks = list(self._preroll)
+                self._preroll.clear()
+                chunks.append(pcm_16k_int16)
+                return chunks, False
+            return [pcm_16k_int16], False
+
+        if self._in_speech:
+            self._silent_frames += 1
+            if self._silent_frames >= self.end_silence_frames:
+                self._in_speech = False
+                self._silent_frames = 0
+                return [pcm_16k_int16], True
+            return [pcm_16k_int16], False
+
+        # Idle: store in rolling pre-roll, emit ZERO packets.
+        self._preroll.append(pcm_16k_int16)
+        return [], False
+
+    def force_end(self) -> bool:
+        if self._in_speech:
+            self._in_speech = False
+            self._silent_frames = 0
+            return True
+        return False
+
+
 class LiveSessionManager:
     """
-    Gear 1 gemini-live-1 WebSocket session with:
-      - Persistent warm connection reuse across consecutive turns (v1.1.0)
-      - Transparent auto-reconnect on idle disconnect, GoAway, or socket drop
-      - Multi-turn NON_BLOCKING tool chaining (max_tool_rounds=12)
+    Gear 1 gemini-live-1 Always-Live Full-Duplex Session (v2.0.0):
+      - Concurrent continuous _receive_loop + _audio_uplink_loop + _video_uplink_loop
+      - Session resumption handle capture + transparent GoAway/1011 reconnect
+      - Real-time input_transcription & output_transcription callbacks
+      - NON_BLOCKING tool dispatch + tool_call_cancellation support
+      - Hybrid VAD (320 ms pre-roll + instant audio_stream_end=True)
     """
 
     def __init__(
@@ -61,6 +162,7 @@ class LiveSessionManager:
         config: Config,
         tool_executor: ToolExecutor,
         on_text: Callable[[str], None] | None = None,
+        on_input_text: Callable[[str], None] | None = None,
         on_tool: Callable[[str, dict, float], None] | None = None,
         on_audio: Callable[[bytes], None] | None = None,
         on_interrupted: Callable[[], None] | None = None,
@@ -68,29 +170,46 @@ class LiveSessionManager:
         self.config = config
         self.tool_executor = tool_executor
         self.on_text = on_text or (lambda s: print(s, end="", flush=True))
+        self.on_input_text = on_input_text
         self.on_tool = on_tool or (lambda name, res, ms: None)
         self.on_audio = on_audio
         self.on_interrupted = on_interrupted
+
         self._client: genai.Client | None = None
         self._session_cm: object | None = None
         self._active_session: object | None = None
+        self._resume_handle: str | None = None
         self._turn_lock = asyncio.Lock()
+
+        # Full-duplex state
+        self._stop_event = asyncio.Event()
+        self._duplex_task: asyncio.Task[None] | None = None
+        self._tool_tasks: dict[str, asyncio.Task[None]] = {}
+        self._video_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
+        self._vad_gate = HybridVadGate()
 
     @property
     def is_live_active(self) -> bool:
         return self._active_session is not None
+
+    @property
+    def resume_handle(self) -> str | None:
+        return self._resume_handle
 
     async def ensure_connected(self) -> object:
         if self._active_session is not None:
             return self._active_session
         if self._client is None:
             self._client = build_live_client(self.config)
-        live_cfg = build_live_config(getattr(self.tool_executor, "mcp_bridge", None))
+        live_cfg = build_live_config(
+            getattr(self.tool_executor, "mcp_bridge", None),
+            resume_handle=self._resume_handle,
+        )
         cm = self._client.aio.live.connect(model=self.config.gemini_live_model, config=live_cfg)
         session = await asyncio.wait_for(cm.__aenter__(), timeout=self.config.live_connect_timeout_s)
         self._session_cm = cm
         self._active_session = session
-        logger.info("Connected warm Gemini Live session (%s)", self.config.gemini_live_model)
+        logger.info("Connected Gemini Live session (%s, resumed=%s)", self.config.gemini_live_model, bool(self._resume_handle))
         return session
 
     async def warm_connect(self) -> None:
@@ -100,6 +219,18 @@ class LiveSessionManager:
             logger.warning("Warm connect failed (will retry on turn): %s", exc)
 
     async def close(self) -> None:
+        self._stop_event.set()
+        if self._duplex_task and not self._duplex_task.done():
+            self._duplex_task.cancel()
+            try:
+                await self._duplex_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._duplex_task = None
+        for t in list(self._tool_tasks.values()):
+            t.cancel()
+        self._tool_tasks.clear()
+
         cm = self._session_cm
         self._session_cm = None
         self._active_session = None
@@ -109,6 +240,134 @@ class LiveSessionManager:
             except Exception:
                 pass
 
+    def start_full_duplex(self, audio_queue: asyncio.Queue[bytes]) -> None:
+        if self._duplex_task and not self._duplex_task.done():
+            return
+        self._stop_event.clear()
+        self._duplex_task = asyncio.create_task(self._duplex_supervisor(audio_queue), name="gemini-live-duplex")
+
+    async def _duplex_supervisor(self, audio_queue: asyncio.Queue[bytes]) -> None:
+        while not self._stop_event.is_set():
+            try:
+                session = await self.ensure_connected()
+                recv_task = asyncio.create_task(self._receive_loop(session), name="live-recv")
+                audio_task = asyncio.create_task(self._audio_uplink_loop(session, audio_queue), name="live-audio-up")
+                video_task = asyncio.create_task(self._video_uplink_loop(session), name="live-video-up")
+                done, pending = await asyncio.wait(
+                    {recv_task, audio_task, video_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for d in done:
+                    exc = d.exception()
+                    if exc:
+                        raise exc
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Full-duplex Live loop interrupted (%s); reconnecting with handle...", exc)
+                cm = self._session_cm
+                self._session_cm = None
+                self._active_session = None
+                if cm is not None:
+                    try:
+                        await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                await asyncio.sleep(0.5)
+
+    async def _receive_loop(self, session: object) -> None:
+        while not self._stop_event.is_set():
+            async for response in session.receive():  # type: ignore[attr-defined]
+                self._process_response(session, response)
+                if getattr(response, "go_away", None) is not None:
+                    logger.warning("Gemini Live GoAway received; triggering clean resumption reconnect.")
+                    raise ConnectionResetError("GO_AWAY")
+
+    def _process_response(self, session: object, response: object) -> tuple[bool, bool]:
+        had_tool = False
+        had_text = False
+
+        # Capture session resumption handle
+        res_upd = getattr(response, "session_resumption_update", None)
+        if res_upd is not None:
+            new_handle = getattr(res_upd, "new_handle", None)
+            if new_handle:
+                self._resume_handle = str(new_handle)
+
+        # Tool call cancellation
+        tc_cancel = getattr(response, "tool_call_cancellation", None)
+        if tc_cancel is not None:
+            for cid in (getattr(tc_cancel, "ids", None) or []):
+                task = self._tool_tasks.pop(str(cid), None)
+                if task and not task.done():
+                    task.cancel()
+
+        # NON_BLOCKING tool calls
+        tool_call = getattr(response, "tool_call", None)
+        if tool_call and getattr(tool_call, "function_calls", None):
+            had_tool = True
+            for fc in tool_call.function_calls:
+                fid = str(fc.id or "")
+                task = asyncio.create_task(
+                    self._execute_and_reply(session, fc),
+                    name=f"tool-{fc.name}",
+                )
+                if fid:
+                    self._tool_tasks[fid] = task
+                    task.add_done_callback(lambda _, k=fid: self._tool_tasks.pop(k, None))
+
+        server_content = getattr(response, "server_content", None)
+        if server_content is not None:
+            if getattr(server_content, "interrupted", False) and self.on_interrupted:
+                self.on_interrupted()
+
+            in_tx = getattr(server_content, "input_transcription", None)
+            if in_tx and getattr(in_tx, "text", None) and self.on_input_text:
+                self.on_input_text(in_tx.text)
+
+            model_turn = getattr(server_content, "model_turn", None)
+            parts = getattr(model_turn, "parts", None) or []
+            if self.on_audio:
+                for part in parts:
+                    inline = getattr(part, "inline_data", None)
+                    data = getattr(inline, "data", None) if inline else None
+                    if data:
+                        self.on_audio(bytes(data))
+
+            out_tx = getattr(server_content, "output_transcription", None)
+            if out_tx and getattr(out_tx, "text", None):
+                had_text = True
+                self.on_text(out_tx.text)
+
+        return had_tool, had_text
+
+    async def _audio_uplink_loop(self, session: object, audio_queue: asyncio.Queue[bytes]) -> None:
+        while not self._stop_event.is_set():
+            try:
+                pcm = await asyncio.wait_for(audio_queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            chunks, emit_end = self._vad_gate.process(pcm)
+            for c in chunks:
+                await session.send_realtime_input(  # type: ignore[attr-defined]
+                    audio=types.Blob(data=c, mime_type="audio/pcm;rate=16000")
+                )
+            if emit_end:
+                await session.send_realtime_input(audio_stream_end=True)  # type: ignore[attr-defined]
+
+    async def _video_uplink_loop(self, session: object) -> None:
+        while not self._stop_event.is_set():
+            try:
+                jpeg = await asyncio.wait_for(self._video_queue.get(), timeout=1.0)
+            except asyncio.TimeoutError:
+                continue
+            await session.send_realtime_input(  # type: ignore[attr-defined]
+                video=types.Blob(data=jpeg, mime_type="image/jpeg")
+            )
+
     async def send_audio_chunk(self, pcm_16k_bytes: bytes) -> None:
         session = self._active_session
         if session is None or not pcm_16k_bytes:
@@ -117,13 +376,21 @@ class LiveSessionManager:
             audio=types.Blob(data=pcm_16k_bytes, mime_type="audio/pcm;rate=16000")
         )
 
-    async def send_video_frame(self, jpeg_bytes: bytes) -> None:
+    async def send_audio_stream_end(self) -> None:
         session = self._active_session
-        if session is None or not jpeg_bytes:
+        if session is None:
             return
-        await session.send_realtime_input(  # type: ignore[attr-defined]
-            video=types.Blob(data=jpeg_bytes, mime_type="image/jpeg")
-        )
+        await session.send_realtime_input(audio_stream_end=True)  # type: ignore[attr-defined]
+
+    async def send_video_frame(self, jpeg_bytes: bytes) -> None:
+        if not jpeg_bytes:
+            return
+        if self._video_queue.full():
+            try:
+                self._video_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self._video_queue.put_nowait(jpeg_bytes)
 
     async def send_context_update(self, text: str) -> None:
         session = self._active_session
@@ -135,7 +402,6 @@ class LiveSessionManager:
         )
 
     async def probe_handshake(self) -> dict[str, str]:
-        """Quick connection handshake check against gemini-live-1 (v1beta, MINIMAL)."""
         t0 = time.perf_counter()
         await self.ensure_connected()
         elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -148,97 +414,65 @@ class LiveSessionManager:
         }
 
     async def run_turn(self, user_prompt: str, max_reconnects: int = 1) -> str:
-        """Send one user goal over the persistent warm session (auto-reconnecting on drop/GoAway)."""
+        """Send one text turn over the persistent warm session (multi-turn NON_BLOCKING tool loop)."""
         async with self._turn_lock:
             transcript_parts: list[str] = []
+            orig_on_text = self.on_text
+
+            def _capture(s: str) -> None:
+                transcript_parts.append(s)
+                orig_on_text(s)
+
+            self.on_text = _capture
             attempt = 0
+            try:
+                while True:
+                    reconnect_requested = False
+                    try:
+                        session = await self.ensure_connected()
+                        await session.send_client_content(  # type: ignore[attr-defined]
+                            turns=types.Content(
+                                role="user",
+                                parts=[types.Part.from_text(text=user_prompt)],
+                            ),
+                            turn_complete=True,
+                        )
 
-            while True:
-                reconnect_requested = False
-                pending_tasks: set[asyncio.Task[None]] = set()
+                        for _round in range(12):
+                            round_had_tool = False
+                            round_had_text = False
+                            async for response in session.receive():  # type: ignore[attr-defined]
+                                if getattr(response, "go_away", None) is not None:
+                                    reconnect_requested = True
+                                    break
+                                ht, hx = self._process_response(session, response)
+                                round_had_tool = round_had_tool or ht
+                                round_had_text = round_had_text or hx
 
-                try:
-                    session = await self.ensure_connected()
-                    await session.send_client_content(  # type: ignore[attr-defined]
-                        turns=types.Content(
-                            role="user",
-                            parts=[types.Part.from_text(text=user_prompt)],
-                        ),
-                        turn_complete=True,
-                    )
-
-                    # session.receive() yields events for ONE server turn and ends on turn_complete.
-                    max_tool_rounds = 12
-                    for _round in range(max_tool_rounds):
-                        round_had_tool_call = False
-                        round_had_text = False
-
-                        async for response in session.receive():  # type: ignore[attr-defined]
-                            if getattr(response, "go_away", None) is not None:
-                                logger.warning("Gemini Live received GoAway; scheduling reconnect.")
-                                reconnect_requested = True
+                            if reconnect_requested:
                                 break
-
-                            tool_call = getattr(response, "tool_call", None)
-                            if tool_call and getattr(tool_call, "function_calls", None):
-                                round_had_tool_call = True
-                                for fc in tool_call.function_calls:
-                                    task = asyncio.create_task(
-                                        self._execute_and_reply(session, fc),
-                                        name=f"tool-{fc.name}",
-                                    )
-                                    pending_tasks.add(task)
-                                    task.add_done_callback(pending_tasks.discard)
-
-                            server_content = getattr(response, "server_content", None)
-                            if server_content is not None:
-                                if getattr(server_content, "interrupted", False) and self.on_interrupted:
-                                    self.on_interrupted()
-
-                                model_turn = getattr(server_content, "model_turn", None)
-                                parts = getattr(model_turn, "parts", None) or []
-                                if self.on_audio:
-                                    for part in parts:
-                                        inline = getattr(part, "inline_data", None)
-                                        data = getattr(inline, "data", None) if inline else None
-                                        if data:
-                                            self.on_audio(bytes(data))
-
-                                out_tx = getattr(server_content, "output_transcription", None)
-                                if out_tx and getattr(out_tx, "text", None):
-                                    round_had_text = True
-                                    text = out_tx.text
-                                    transcript_parts.append(text)
-                                    self.on_text(text)
-
-                        if reconnect_requested:
-                            break
-
-                        if pending_tasks:
-                            await asyncio.gather(*pending_tasks, return_exceptions=True)
-
-                        if round_had_tool_call:
+                            pending = list(self._tool_tasks.values())
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            if round_had_tool:
+                                continue
+                            if round_had_text or not round_had_tool:
+                                break
+                    except Exception as exc:
+                        await self.close()
+                        if attempt < max_reconnects:
+                            attempt += 1
+                            logger.warning("Gemini Live turn dropped (%s); reconnecting (%d/%d)...", exc, attempt, max_reconnects)
                             continue
+                        raise
 
-                        if round_had_text or not round_had_tool_call:
-                            break
-
-                except Exception as exc:
-                    for t in pending_tasks:
-                        t.cancel()
-                    await self.close()
-                    if attempt < max_reconnects:
+                    if reconnect_requested and attempt < max_reconnects:
                         attempt += 1
-                        logger.warning("Gemini Live turn dropped (%s); reconnecting (%d/%d)...", exc, attempt, max_reconnects)
+                        await self.close()
                         continue
-                    raise
-
-                if reconnect_requested and attempt < max_reconnects:
-                    attempt += 1
-                    await self.close()
-                    logger.info("Reconnecting Gemini Live session (attempt %d/%d)...", attempt, max_reconnects)
-                    continue
-                break
+                    break
+            finally:
+                self.on_text = orig_on_text
 
             return "".join(transcript_parts).strip()
 

@@ -44,7 +44,10 @@ class Config:
         default_factory=lambda: os.getenv("VOICE_STT_PRESET", "moonshine_tiny").strip() or "moonshine_tiny"
     )
     voice_mode_default: str = field(
-        default_factory=lambda: os.getenv("VOICE_MODE_DEFAULT", "local").strip().lower() or "local"
+        default_factory=lambda: os.getenv("VOICE_MODE_DEFAULT", "live").strip().lower() or "live"
+    )
+    always_live_on_boot: bool = field(
+        default_factory=lambda: os.getenv("ALWAYS_LIVE_ON_BOOT", "true").strip().lower() not in ("0", "false", "no")
     )
     voice_echo_gate: bool = field(
         default_factory=lambda: os.getenv("VOICE_ECHO_GATE", "true").strip().lower() not in ("0", "false", "no")

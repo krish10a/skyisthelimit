@@ -102,6 +102,11 @@ class AgentHub:
             config=config,
             tool_executor=self.tool_executor,
             on_text=lambda s: print(s, end="", flush=True),
+            on_input_text=lambda s: (
+                asyncio.create_task(self._safe_voice_level(0.5, s, "live"))
+                if self._loop and self.windriver.is_connected
+                else None
+            ),
             on_tool=lambda name, res, ms: print(
                 f"\n  [Gear 1 {config.gemini_live_model} | tool: {name} | ok={res.get('ok')} | {ms:.0f} ms]"
             ),
@@ -210,9 +215,12 @@ class AgentHub:
                 await self._safe_ui_state("error", "Set GEMINI_API_KEY for Skydive Live", "Live")
                 return
             self._live_streaming = True
+            self.audio.set_muted(False)
+            self.audio.start(self._loop)
+            self.live.start_full_duplex(self.audio.uplink_queue)
             await self._safe_ui_state("listening", "Live…", "Live")
             try:
-                await self.windriver.screen_start_stream(max_fps=1.0, max_width=1024, quality=65)
+                await self.windriver.screen_start_stream(max_fps=1.0, max_width=1024, quality=60)
             except Exception as exc:
                 logger.warning("Could not start screen stream: %s", exc)
             await self._push_status()

@@ -42,7 +42,8 @@ Fast, Windows-native, hybrid AI desktop agent designed for **low RAM/VRAM laptop
 5. *(Optional)* **Admin-window control without UAC on boot:**
    Run `.\scripts\install_elevated_task.ps1` from an Administrator PowerShell prompt. (`ShellLauncher.cs` continues launching user apps as normal medium-integrity.)
 
-### Key Defaults (`v1.2.0`)
+### Key Defaults (`v2.0.0`)
+- **UI:** Exact Opensky renderer HTML/CSS/SVG/JS hosted natively in WPF `WebView2CompositionControl` (`https://opensky.local/index.html`, zero Electron/Node).
+- **Voice:** `VOICE_MODE_DEFAULT=live` + `ALWAYS_LIVE_ON_BOOT=true` — continuous full-duplex `gemini-live-1` audio with Hybrid VAD (`320 ms` pre-roll + instant `audio_stream_end=True`, zero silence bytes sent), `session_resumption`, `context_window_compression`, and pure-numpy 80 Hz high-pass + soft AGC DSP.
 - `GROUNDER_PROVIDER=gemini` (`gemini-3.5-flash-lite` primary, optional NVIDIA fallback with 2-strike `300s` circuit breaker).
 - `GEMINI_PLANNER_MODEL=gemini-3.5-flash-lite` (`~2.0s` structured planning).
-- Persistent warm `gemini-live-1` session (`~1.6s` warm turn).

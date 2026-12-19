@@ -25,6 +25,9 @@ def test_echo_gate_suppresses_low_rms_and_allows_high_rms_barge_in() -> None:
     assert gated_quiet == bytes(len(quiet_mic))  # suppressed to silence
 
     loud_mic = (np.ones(640, dtype=np.int16) * 12000).tobytes()  # high RMS (~0.36)
+    # v2.0.0 requires 3 consecutive loud frames to prevent speaker-pop false barge-in
+    assert mgr.process_mic_chunk(loud_mic) == bytes(len(loud_mic))
+    assert mgr.process_mic_chunk(loud_mic) == bytes(len(loud_mic))
     gated_loud = mgr.process_mic_chunk(loud_mic)
     assert gated_loud == loud_mic  # barge-in allowed through
 

@@ -23,7 +23,7 @@ async def test_screen_frame_drops_redacted_and_forwards_valid() -> None:
 
 
 def test_settings_changed_updates_hub_and_echo_gate() -> None:
-    hub = AgentHub(Config())
+    hub = AgentHub(Config(voice_mode_default="local"))
     assert hub.voice_mode == "local"
     assert hub.echo_gate is True
     assert hub.show_reticles is True

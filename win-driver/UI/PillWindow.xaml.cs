@@ -1,33 +1,44 @@
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Media.Animation;
-using System.Windows.Threading;
+using System.Windows.Interop;
+using Microsoft.Web.WebView2.Core;
 using WinSkydive.WinDriver.Core;
 
 namespace WinSkydive.WinDriver.UI;
 
+/// <summary>
+/// Hosts Opensky's exact HTML/CSS/SVG/JS renderer natively inside WPF via WebView2CompositionControl
+/// (true per-pixel alpha transparency, zero Electron/Node overhead, native Win32 drag).
+/// </summary>
 public partial class PillWindow : Window
 {
-    private const double CollapsedWidth = 240;
-    private const double ExpandedWidth = 320;
-    private const double ListeningMinWidth = 190;
-    private const double SheetWidth = 352;
-    private const int ShrinkDelayMs = 430;
+    private const int WM_NCLBUTTONDOWN = 0x00A1;
+    private const int HT_CAPTION = 0x0002;
+    private const double DefaultWidth = 240;
+    private const double DefaultHeight = 42;
 
-    private static readonly KeySpline OpenskyEaseOut = new(0.2, 0.8, 0.2, 1.0);
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
 
-    private readonly DispatcherTimer _shrinkTimer;
-    private readonly Storyboard? _spinnerStoryboard;
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
     private GlobalHotkeyManager? _hotkeys;
     private string _currentState = "collapsed";
-    private string _voiceMode = "local";
-    private bool _showReticles = true;
-    private bool _echoGate = true;
+    private string _voiceMode = "live";
     private string? _activeReviewId;
     private double _anchorCenterX;
     private double _anchorTopY;
     private bool _anchored;
+    private bool _webReady;
+    private bool _uiLoaded;
+    private readonly Queue<string> _pendingScripts = new();
+
+    public bool IsWebViewReady => _uiLoaded;
+    public int JsErrorCount { get; private set; }
 
     public event Action<string>? CommandSubmitted;
     public event Action<string, bool>? ReviewDecided;
@@ -39,42 +50,21 @@ public partial class PillWindow : Window
     public PillWindow()
     {
         InitializeComponent();
-        _spinnerStoryboard = TryFindResource("SpinnerStoryboard") as Storyboard;
 
-        _shrinkTimer = new DispatcherTimer
-        {
-            Interval = TimeSpan.FromMilliseconds(ShrinkDelayMs)
-        };
-        _shrinkTimer.Tick += (_, _) =>
-        {
-            _shrinkTimer.Stop();
-            double targetW = TargetWidthForState(_currentState);
-            Width = targetW;
-            RepositionToAnchor(targetW);
-        };
-
-        Loaded += (_, _) =>
+        Loaded += async (_, _) =>
         {
             AnchorTopCenter();
-            UpdateModeButtons();
-            BadgeDriver.Text = $"WinDriver: {(ShellLauncher.IsElevated() ? "Elevated" : "Std")} (PerMonitorV2)";
             _hotkeys = new GlobalHotkeyManager(
                 onToggle: () => Dispatcher.Invoke(ToggleExpand),
                 onEscape: () => Dispatcher.Invoke(() => AbortRequested?.Invoke("hotkey_escape")),
                 onVoiceToggle: () => Dispatcher.Invoke(() => VoiceToggleRequested?.Invoke("hotkey")));
             _hotkeys.Attach(this);
+            await InitWebViewAsync();
         };
 
         Closed += (_, _) =>
         {
-            _shrinkTimer.Stop();
             _hotkeys?.Dispose();
-        };
-
-        MouseEnter += (_, _) =>
-        {
-            if (_currentState == "collapsed")
-                SetState("idle");
         };
     }
 
@@ -84,168 +74,248 @@ public partial class PillWindow : Window
         _anchorCenterX = workArea.Left + workArea.Width / 2.0;
         _anchorTopY = workArea.Top + 7.0;
         _anchored = true;
-        RepositionToAnchor(CollapsedWidth);
+        RepositionToAnchor(DefaultWidth, DefaultHeight);
     }
 
-    private void RepositionToAnchor(double targetWidth)
+    private void RepositionToAnchor(double targetWidth, double targetHeight)
     {
         if (!_anchored) return;
         var workArea = SystemParameters.WorkArea;
-        double left = Math.Max(workArea.Left, Math.Min(_anchorCenterX - targetWidth / 2.0, workArea.Right - targetWidth));
-        double top = Math.Max(workArea.Top, Math.Min(_anchorTopY, workArea.Bottom - 60));
-        Left = left;
-        Top = top;
+        double w = Math.Clamp(targetWidth, 180, Math.Min(workArea.Width, 480));
+        double h = Math.Clamp(targetHeight, DefaultHeight, workArea.Height - 24);
+        Width = w;
+        Height = h;
+        Left = Math.Max(workArea.Left, Math.Min(_anchorCenterX - w / 2.0, workArea.Right - w));
+        Top = Math.Max(workArea.Top, Math.Min(_anchorTopY, workArea.Bottom - h));
     }
 
-    private double TargetWidthForState(string state) => state switch
+    private async Task InitWebViewAsync()
     {
-        "idle" => ExpandedWidth,
-        "listening" => string.IsNullOrWhiteSpace(PartialTextBlock.Text)
-            ? ListeningMinWidth
-            : Math.Clamp(PartialTextBlock.Text.Length * 7.2 + 180, 220, 400),
-        "busy" => SheetWidth,
-        "review_sheet" => SheetWidth,
-        "settings" => SheetWidth,
-        "error" => SheetWidth,
-        _ => CollapsedWidth,
-    };
+        try
+        {
+            string profileDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "WinSkydive",
+                "webview2_profile");
+            Directory.CreateDirectory(profileDir);
+
+            WebView.DefaultBackgroundColor = Color.Transparent;
+
+            var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profileDir);
+            await WebView.EnsureCoreWebView2Async(env);
+
+            var core = WebView.CoreWebView2;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            core.Settings.IsZoomControlEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+#if !DEBUG
+            core.Settings.AreDevToolsEnabled = false;
+#endif
+
+            string uiFolder = Path.Combine(AppContext.BaseDirectory, "UI", "opensky-ui");
+            core.SetVirtualHostNameToFolderMapping(
+                "opensky.local",
+                uiFolder,
+                CoreWebView2HostResourceAccessKind.Allow);
+
+            core.WebMessageReceived += OnWebMessageReceived;
+            core.NavigationCompleted += (_, args) =>
+            {
+                if (!args.IsSuccess)
+                    Console.Error.WriteLine($"[PillWindow] Navigation failed: {args.WebErrorStatus}");
+                else
+                    Console.WriteLine("[PillWindow] Loaded https://opensky.local/index.html via WebView2CompositionControl");
+            };
+
+            _webReady = true;
+            core.Navigate("https://opensky.local/index.html");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[PillWindow] WebView2 init failed: {ex.Message}");
+        }
+    }
+
+    private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(e.TryGetWebMessageAsString());
+            var root = doc.RootElement;
+            string type = root.TryGetProperty("type", out var t) ? t.GetString() ?? "" : "";
+            var payload = root.TryGetProperty("payload", out var p) ? p : default;
+
+            switch (type)
+            {
+                case "ui.ready":
+                    _uiLoaded = true;
+                    FlushPendingScripts();
+                    break;
+
+                case "window.resize":
+                {
+                    double w = payload.TryGetProperty("width", out var we) ? we.GetDouble() : DefaultWidth;
+                    double h = payload.TryGetProperty("height", out var he) ? he.GetDouble() : DefaultHeight;
+                    Dispatcher.Invoke(() => RepositionToAnchor(w, h));
+                    break;
+                }
+
+                case "window.drag_start":
+                    Dispatcher.Invoke(() =>
+                    {
+                        var hwnd = new WindowInteropHelper(this).Handle;
+                        if (hwnd != IntPtr.Zero)
+                        {
+                            ReleaseCapture();
+                            SendMessage(hwnd, WM_NCLBUTTONDOWN, new IntPtr(HT_CAPTION), IntPtr.Zero);
+                            _anchorCenterX = Left + Width / 2.0;
+                            _anchorTopY = Top;
+                        }
+                    });
+                    break;
+
+                case "window.hide":
+                    Dispatcher.Invoke(Hide);
+                    break;
+
+                case "ui.command":
+                {
+                    string text = payload.TryGetProperty("text", out var te) ? te.GetString()?.Trim() ?? "" : "";
+                    if (!string.IsNullOrEmpty(text))
+                    {
+                        SetState("busy", text, "Routing");
+                        CommandSubmitted?.Invoke(text);
+                    }
+                    break;
+                }
+
+                case "ui.voice_toggle":
+                {
+                    string src = payload.TryGetProperty("source", out var se) ? se.GetString() ?? "button" : "button";
+                    VoiceToggleRequested?.Invoke(src);
+                    break;
+                }
+
+                case "user.abort":
+                {
+                    string src = payload.TryGetProperty("source", out var se) ? se.GetString() ?? "ui_cancel" : "ui_cancel";
+                    if (_currentState == "review_sheet" && _activeReviewId is not null)
+                    {
+                        var rid = _activeReviewId;
+                        HideReview(rid);
+                        ReviewDecided?.Invoke(rid, false);
+                    }
+                    else
+                    {
+                        AbortRequested?.Invoke(src);
+                    }
+                    break;
+                }
+
+                case "ui.next":
+                {
+                    string action = payload.TryGetProperty("action", out var ae) ? ae.GetString() ?? "" : "";
+                    if (_activeReviewId is not null && action is "allow" or "cancel" or "dismiss")
+                    {
+                        var rid = _activeReviewId;
+                        bool approved = action == "allow";
+                        HideReview(rid);
+                        ReviewDecided?.Invoke(rid, approved);
+                    }
+                    break;
+                }
+
+                case "ui.settings_changed":
+                {
+                    string? vm = payload.TryGetProperty("voice_mode", out var vme) ? vme.GetString() : null;
+                    bool? ret = payload.TryGetProperty("show_reticles", out var re) && re.ValueKind is JsonValueKind.True or JsonValueKind.False ? re.GetBoolean() : null;
+                    bool? eg = payload.TryGetProperty("echo_gate", out var ee) && ee.ValueKind is JsonValueKind.True or JsonValueKind.False ? ee.GetBoolean() : null;
+                    SettingsChanged?.Invoke(vm, ret, eg);
+                    break;
+                }
+
+                case "ui.quit":
+                    QuitRequested?.Invoke();
+                    break;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[PillWindow] WebMessage error: {ex.Message}");
+        }
+    }
+
+    private void PushToUi(string channel, string? name, object? data)
+    {
+        var json = JsonSerializer.Serialize(new { channel, name, data });
+        var script = $"window.__winSkydiveReceive && window.__winSkydiveReceive({json});";
+        Dispatcher.Invoke(() =>
+        {
+            if (!_webReady || !_uiLoaded || WebView.CoreWebView2 is null)
+            {
+                if (_pendingScripts.Count < 32)
+                    _pendingScripts.Enqueue(script);
+                return;
+            }
+            _ = WebView.CoreWebView2.ExecuteScriptAsync(script);
+        });
+    }
+
+    private void FlushPendingScripts()
+    {
+        if (WebView.CoreWebView2 is null) return;
+        while (_pendingScripts.Count > 0)
+        {
+            var script = _pendingScripts.Dequeue();
+            _ = WebView.CoreWebView2.ExecuteScriptAsync(script);
+        }
+    }
 
     public void ToggleExpand()
     {
         if (!IsVisible) Show();
-        if (_currentState == "collapsed")
-        {
-            SetState("idle");
-            Activate();
-            CommandInput.Focus();
-        }
-        else if (_currentState == "idle")
-        {
-            if (IsActive && string.IsNullOrWhiteSpace(CommandInput.Text))
-                SetState("collapsed");
-            else
-            {
-                Activate();
-                CommandInput.Focus();
-            }
-        }
-        else
-        {
-            Activate();
-        }
+        Activate();
+        PushToUi("ui", "open", new { focus = true });
+        PushToUi("ui", "focus", null);
     }
 
     public void SetState(string state, string? statusText = null, string? gear = null)
     {
-        Dispatcher.Invoke(() =>
+        string normalized = state.Trim().ToLowerInvariant();
+        _currentState = normalized;
+        Dispatcher.Invoke(() => _hotkeys?.SetEscapeArmed(normalized is "busy" or "review_sheet" or "listening"));
+
+        if (normalized == "listening")
         {
-            string normalized = state.Trim().ToLowerInvariant();
-            if (normalized is not ("collapsed" or "idle" or "listening" or "busy" or "review_sheet" or "settings" or "error"))
-                normalized = "idle";
-
-            _currentState = normalized;
-
-            // Escape armed dynamically ONLY during busy, review_sheet, or listening.
-            _hotkeys?.SetEscapeArmed(normalized is "busy" or "review_sheet" or "listening");
-
-            bool showInput = normalized == "idle";
-            bool showHint = normalized == "collapsed";
-            bool showWave = normalized == "listening";
-            bool showStatus = normalized is "busy" or "error" or "review_sheet";
-            bool showSpinner = normalized == "busy";
-            bool showGear = normalized is "idle" or "settings";
-
-            HintLabel.Visibility = showHint ? Visibility.Visible : Visibility.Collapsed;
-            CommandInput.Visibility = showInput ? Visibility.Visible : Visibility.Collapsed;
-            WaveformPanel.Visibility = showWave ? Visibility.Visible : Visibility.Collapsed;
-            StatusText.Visibility = showStatus ? Visibility.Visible : Visibility.Collapsed;
-            SpinnerHost.Visibility = showSpinner ? Visibility.Visible : Visibility.Collapsed;
-            GearBtn.Visibility = showGear ? Visibility.Visible : Visibility.Collapsed;
-            SettingsSheet.Visibility = normalized == "settings" ? Visibility.Visible : Visibility.Collapsed;
-
-            if (normalized != "review_sheet")
-                ReviewSheet.Visibility = Visibility.Collapsed;
-
-            if (showSpinner)
-                _spinnerStoryboard?.Begin(this, true);
-            else
-                _spinnerStoryboard?.Stop(this);
-
-            if (normalized == "listening")
-            {
-                bool live = _voiceMode == "live";
-                BrandDot.Fill = (System.Windows.Media.Brush)FindResource(live ? "StatusOkBrush" : "AccentBrush");
-                PartialTextBlock.Text = statusText ?? string.Empty;
-                ActionIcon.Text = "■";
-                ActionIcon.Foreground = (System.Windows.Media.Brush)FindResource("StatusStopBrush");
-                ActionBtn.ToolTip = "Stop listening (Esc)";
-            }
-            else if (normalized == "busy")
-            {
-                BrandDot.Fill = (System.Windows.Media.Brush)FindResource("StatusInfoBrush");
-                string prefix = string.IsNullOrWhiteSpace(gear) ? "" : $"{gear} · ";
-                StatusText.Text = string.IsNullOrWhiteSpace(statusText) ? $"{prefix}Working…" : $"{prefix}{statusText}";
-                ActionIcon.Text = "■";
-                ActionIcon.Foreground = (System.Windows.Media.Brush)FindResource("StatusStopBrush");
-                ActionBtn.ToolTip = "Abort (Esc)";
-            }
-            else if (normalized == "error")
-            {
-                BrandDot.Fill = (System.Windows.Media.Brush)FindResource("StatusStopBrush");
-                StatusText.Text = string.IsNullOrWhiteSpace(statusText) ? "Error" : statusText;
-                ActionIcon.Text = "↵";
-                ActionIcon.Foreground = (System.Windows.Media.Brush)FindResource("AccentBrush");
-                ActionBtn.ToolTip = "Open prompt";
-            }
-            else if (normalized == "review_sheet")
-            {
-                BrandDot.Fill = (System.Windows.Media.Brush)FindResource("StatusWarnBrush");
-                StatusText.Text = string.IsNullOrWhiteSpace(statusText) ? "Waiting for approval…" : statusText;
-                ActionIcon.Text = "■";
-                ActionIcon.Foreground = (System.Windows.Media.Brush)FindResource("StatusStopBrush");
-                ActionBtn.ToolTip = "Cancel";
-            }
-            else
-            {
-                BrandDot.Fill = (System.Windows.Media.Brush)FindResource("AccentBrush");
-                ActionIcon.Text = "🎙";
-                ActionIcon.Foreground = (System.Windows.Media.Brush)FindResource("AccentBrush");
-                ActionBtn.ToolTip = "Toggle voice (Ctrl+Shift+Space)";
-            }
-
-            if (normalized == "idle")
-                CommandInput.Focus();
-
-            AnimatePillWidth(TargetWidthForState(normalized));
-        });
+            PushToUi("ui", "listening", null);
+            if (!string.IsNullOrEmpty(statusText))
+                PushToUi("ui", "partial", statusText);
+        }
+        else if (normalized == "busy")
+        {
+            string label = string.IsNullOrWhiteSpace(gear) ? (statusText ?? "Working…") : $"{gear} · {statusText ?? "Working…"}";
+            PushToUi("ui", "status", label);
+            PushToUi("ui", "busy", true);
+        }
+        else if (normalized == "idle" || normalized == "collapsed")
+        {
+            PushToUi("ui", "busy", false);
+            PushToUi("ui", "end", null);
+        }
+        else if (normalized == "error")
+        {
+            PushToUi("ui", "busy", false);
+            PushToUi("ui", "status", statusText ?? "Error");
+        }
     }
 
     public void SetVoiceLevel(double rms, string? partialText = null, string? mode = null)
     {
-        Dispatcher.Invoke(() =>
-        {
-            if (!string.IsNullOrWhiteSpace(mode))
-            {
-                _voiceMode = mode.Trim().ToLowerInvariant() == "live" ? "live" : "local";
-                UpdateModeButtons();
-            }
+        if (!string.IsNullOrWhiteSpace(mode))
+            _voiceMode = mode == "live" ? "live" : "local";
 
-            double clamped = Math.Clamp(rms, 0.0, 1.0);
-            double[] weights = [0.45, 0.85, 1.0, 0.78, 0.5];
-            FrameworkElement[] bars = [WaveBar1, WaveBar2, WaveBar3, WaveBar4, WaveBar5];
-            for (int i = 0; i < bars.Length; i++)
-            {
-                double h = 4.0 + clamped * 20.0 * weights[i];
-                bars[i].Height = Math.Clamp(h, 4.0, 24.0);
-            }
-
-            if (partialText is not null)
-            {
-                PartialTextBlock.Text = partialText;
-                if (_currentState == "listening")
-                    AnimatePillWidth(TargetWidthForState("listening"));
-            }
-        });
+        if (partialText is not null)
+            PushToUi("ui", "partial", partialText);
     }
 
     public void UpdateStatus(
@@ -256,200 +326,46 @@ public partial class PillWindow : Window
         bool showReticles,
         bool echoGate)
     {
-        Dispatcher.Invoke(() =>
+        _voiceMode = voiceMode == "live" ? "live" : "local";
+        PushToUi("ui", "settings_sync", new
         {
-            _voiceMode = voiceMode == "live" ? "live" : "local";
-            _showReticles = showReticles;
-            _echoGate = echoGate;
-
-            ReticlesCheck.IsChecked = showReticles;
-            EchoGateCheck.IsChecked = echoGate;
-            UpdateModeButtons();
-
-            BadgeBrowser.Text = $"BrowserExt: {(browserConnected ? "Connected" : "Offline")}";
-            BadgeBrowser.Foreground = (System.Windows.Media.Brush)FindResource(browserConnected ? "StatusOkBrush" : "TextMutedBrush");
-
-            BadgeVoice.Text = $"Voice Engine: {(voiceReady ? "Ready (CPU)" : "Loading")}";
-            BadgeVoice.Foreground = (System.Windows.Media.Brush)FindResource(voiceReady ? "StatusOkBrush" : "TextMutedBrush");
-
-            BadgeLive.Text = $"Gemini Live: {(liveActive ? "Streaming" : "Idle")}";
-            BadgeLive.Foreground = (System.Windows.Media.Brush)FindResource(liveActive ? "StatusOkBrush" : "TextMutedBrush");
+            browser_connected = browserConnected,
+            voice_ready = voiceReady,
+            voice_mode = _voiceMode,
+            live_active = liveActive,
+            show_reticles = showReticles,
+            echo_gate = echoGate,
+            voice = true,
         });
-    }
-
-    private void UpdateModeButtons()
-    {
-        bool live = _voiceMode == "live";
-        var accent = (System.Windows.Media.Brush)FindResource("AccentBrush");
-        var onAccent = (System.Windows.Media.Brush)FindResource("TextOnAccentBrush");
-        var fill = (System.Windows.Media.Brush)FindResource("FillBrush");
-        var primary = (System.Windows.Media.Brush)FindResource("TextPrimaryBrush");
-
-        ModeLocalBtn.Background = live ? fill : accent;
-        ModeLocalBtn.Foreground = live ? primary : onAccent;
-        ModeLiveBtn.Background = live ? accent : fill;
-        ModeLiveBtn.Foreground = live ? onAccent : primary;
     }
 
     public void ShowReview(string reviewId, string summary, string? detail = null)
     {
+        _activeReviewId = reviewId;
+        _currentState = "review_sheet";
         Dispatcher.Invoke(() =>
         {
-            _activeReviewId = reviewId;
-            ReviewSummary.Text = summary;
-            if (!string.IsNullOrWhiteSpace(detail))
-            {
-                ReviewDetail.Text = detail;
-                ReviewDetailBox.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                ReviewDetailBox.Visibility = Visibility.Collapsed;
-            }
-            ReviewSheet.Visibility = Visibility.Visible;
-            SetState("review_sheet", "Tier 2 · Confirmation required");
+            _hotkeys?.SetEscapeArmed(true);
             Activate();
+        });
+        PushToUi("ui", "review", new
+        {
+            title = summary,
+            details = detail ?? "",
+            buttons = new object[]
+            {
+                new { act = "cancel", text = "Cancel" },
+                new { act = "allow", text = "Allow once", primary = true },
+            },
         });
     }
 
     public void HideReview(string? reviewId = null)
     {
-        Dispatcher.Invoke(() =>
-        {
-            if (reviewId is not null && _activeReviewId is not null && reviewId != _activeReviewId)
-                return;
-            _activeReviewId = null;
-            ReviewSheet.Visibility = Visibility.Collapsed;
-            if (_currentState == "review_sheet")
-                SetState("idle");
-        });
-    }
-
-    private void AnimatePillWidth(double targetWidth)
-    {
-        _shrinkTimer.Stop();
-        if (targetWidth > Width)
-        {
-            Width = targetWidth;
-            RepositionToAnchor(targetWidth);
-        }
-        var anim = new DoubleAnimationUsingKeyFrames
-        {
-            Duration = TimeSpan.FromMilliseconds(400)
-        };
-        anim.KeyFrames.Add(new SplineDoubleKeyFrame(targetWidth, KeyTime.FromPercent(1.0), OpenskyEaseOut));
-        BarRoot.BeginAnimation(WidthProperty, anim);
-
-        if (targetWidth < Width)
-            _shrinkTimer.Start();
-    }
-
-    private void SubmitCurrentCommand()
-    {
-        string text = CommandInput.Text.Trim();
-        if (string.IsNullOrEmpty(text)) return;
-        CommandInput.Text = string.Empty;
-        SetState("busy", text, "Routing");
-        CommandSubmitted?.Invoke(text);
-    }
-
-    private void DragHandle_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (e.ButtonState == MouseButtonState.Pressed)
-        {
-            DragMove();
-            _anchorCenterX = Left + Width / 2.0;
-            _anchorTopY = Top;
-        }
-    }
-
-    private void HintLabel_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        SetState("idle");
-        Activate();
-        CommandInput.Focus();
-    }
-
-    private void CommandInput_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
-    {
-        if (e.Key == Key.Enter)
-        {
-            e.Handled = true;
-            SubmitCurrentCommand();
-        }
-        else if (e.Key == Key.Escape)
-        {
-            e.Handled = true;
-            SetState("collapsed");
-        }
-    }
-
-    private void GearBtn_Click(object sender, RoutedEventArgs e)
-    {
-        SetState(_currentState == "settings" ? "idle" : "settings");
-    }
-
-    private void ActionBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_currentState == "busy")
-        {
-            AbortRequested?.Invoke("ui_cancel");
-        }
-        else if (_currentState == "listening")
-        {
-            VoiceToggleRequested?.Invoke("button");
-        }
-        else if (_currentState == "review_sheet" && _activeReviewId is not null)
-        {
-            var id = _activeReviewId;
-            HideReview(id);
-            ReviewDecided?.Invoke(id, false);
-        }
-        else
-        {
-            VoiceToggleRequested?.Invoke("button");
-        }
-    }
-
-    private void AllowReviewBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_activeReviewId is null) return;
-        var id = _activeReviewId;
-        HideReview(id);
-        ReviewDecided?.Invoke(id, true);
-    }
-
-    private void CancelReviewBtn_Click(object sender, RoutedEventArgs e)
-    {
-        if (_activeReviewId is null) return;
-        var id = _activeReviewId;
-        HideReview(id);
-        ReviewDecided?.Invoke(id, false);
-    }
-
-    private void ModeLocalBtn_Click(object sender, RoutedEventArgs e)
-    {
-        _voiceMode = "local";
-        UpdateModeButtons();
-        SettingsChanged?.Invoke("local", null, null);
-    }
-
-    private void ModeLiveBtn_Click(object sender, RoutedEventArgs e)
-    {
-        _voiceMode = "live";
-        UpdateModeButtons();
-        SettingsChanged?.Invoke("live", null, null);
-    }
-
-    private void SettingsToggle_Click(object sender, RoutedEventArgs e)
-    {
-        _showReticles = ReticlesCheck.IsChecked == true;
-        _echoGate = EchoGateCheck.IsChecked == true;
-        SettingsChanged?.Invoke(null, _showReticles, _echoGate);
-    }
-
-    private void QuitBtn_Click(object sender, RoutedEventArgs e)
-    {
-        QuitRequested?.Invoke();
+        if (reviewId is not null && _activeReviewId is not null && reviewId != _activeReviewId)
+            return;
+        _activeReviewId = null;
+        if (_currentState == "review_sheet")
+            SetState("idle");
     }
 }
