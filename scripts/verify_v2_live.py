@@ -49,8 +49,8 @@ def synthesize_16k_pcm(phrase: str, out_path: Path) -> bytes:
     subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], check=True)
     with wave.open(str(out_path), "rb") as wf:
         raw = wf.readframes(wf.getnframes())
-    # Append 0.5s silence so Hybrid VAD emits audio_stream_end=True cleanly
-    return raw + bytes(16000 * 2 // 2)
+    # Append 0.8s silence so Hybrid VAD (520 ms EOS) emits audio_stream_end=True cleanly
+    return raw + bytes(int(16000 * 2 * 0.8))
 
 
 async def send_wav_turn(session: object, wav_pcm: bytes, gate: HybridVadGate) -> float:
@@ -87,6 +87,9 @@ async def main() -> int:
         await br.start()
         await asyncio.sleep(1.5)
 
+        err_log = Path.home() / "AppData" / "Local" / "WinSkydive" / "logs" / "webview2_errors.log"
+        err_before = err_log.stat().st_size if err_log.exists() else 0
+
         await wd.ui_set_state("listening", "Hello Opensky", "Live")
         await wd.ui_set_voice_level(0.7, "Hello Opensky...", "live")
         await wd.ui_show_review("rev_v2", "Confirm test", "WebView2 parity check", tier=2)
@@ -94,7 +97,10 @@ async def main() -> int:
         await wd.ui_hide_review("rev_v2")
         await wd.ui_set_state("idle")
         assert proc.poll() is None, "WinDriver exited prematurely!"
-        print("PASS WebView2CompositionControl loaded https://opensky.local/index.html & handled all UI RPCs")
+        err_after = err_log.stat().st_size if err_log.exists() else 0
+        js_errors = 0 if err_after == err_before else len(err_log.read_text(encoding="utf-8").splitlines())
+        print(f"PASS WebView2CompositionControl loaded https://opensky.local/index.html & handled all UI RPCs (js_errors={js_errors})")
+        assert js_errors == 0, f"WebView2 reported {js_errors} JS error(s)!"
 
         # [2] Live 2-Turn Full-Duplex Audio Test on ONE Unbroken gemini-live-1 Session
         print("\n=== [2] Live 2-Turn Full-Duplex Audio (SAME Session) ===")
@@ -122,22 +128,29 @@ async def main() -> int:
             wav2 = synthesize_16k_pcm("Now open WhatsApp.", Path(td) / "t2.wav")
 
             session = await mgr.ensure_connected()
-            gate = HybridVadGate(speech_threshold_rms=0.015, end_silence_frames=12)
+            gate = HybridVadGate(speech_threshold_rms=0.015, end_silence_frames=26)  # 520 ms EOS
 
-            # Turn 1
+            # Turn 1 (strict non-truncation check for 'alpha' + true post_eos_ttfa_ms)
             in_tx.clear(); out_tx.clear(); audio_bytes = 0
-            t1_sent = await send_wav_turn(session, wav1, gate)
+            mgr.last_post_eos_ttfa_ms = None
+            t1_eos = await send_wav_turn(session, wav1, gate)
+            mgr._last_eos_ts = t1_eos
             async for resp in session.receive():  # type: ignore[attr-defined]
                 mgr._process_response(session, resp)
-            t1_ms = (time.perf_counter() - t1_sent) * 1000
+            t1_ms = (time.perf_counter() - t1_eos) * 1000
+            t1_ttfa = mgr.last_post_eos_ttfa_ms or t1_ms
             t1_in = "".join(in_tx).strip()
             t1_out = "".join(out_tx).strip()
-            print(f"PASS Turn 1 ({t1_ms:.0f} ms) | in={t1_in!r} | out={t1_out!r} | audio_bytes={audio_bytes} | resume_handle={bool(mgr.resume_handle)}")
+            print(f"PASS Turn 1 (total={t1_ms:.0f} ms | post_eos_ttfa_ms={t1_ttfa:.0f}) | in={t1_in!r} | out={t1_out!r} | audio_bytes={audio_bytes} | resume_handle={bool(mgr.resume_handle)}")
+            assert "alpha" in t1_in.lower(), f"Turn 1 input truncated! Got: {t1_in!r}"
+            assert "alpha" in t1_out.lower(), f"Turn 1 output missing 'alpha'! Got: {t1_out!r}"
 
             # Turn 2 on SAME unbroken session!
             await asyncio.sleep(0.5)
             in_tx.clear(); out_tx.clear(); tools.clear(); audio_bytes = 0
-            t2_sent = await send_wav_turn(session, wav2, gate)
+            mgr.last_post_eos_ttfa_ms = None
+            t2_eos = await send_wav_turn(session, wav2, gate)
+            mgr._last_eos_ts = t2_eos
             for _round in range(4):
                 had_tool = False
                 async for resp in session.receive():  # type: ignore[attr-defined]
@@ -148,10 +161,11 @@ async def main() -> int:
                     await asyncio.gather(*pending, return_exceptions=True)
                 if not had_tool:
                     break
-            t2_ms = (time.perf_counter() - t2_sent) * 1000
+            t2_ms = (time.perf_counter() - t2_eos) * 1000
+            t2_ttfa = mgr.last_post_eos_ttfa_ms or t2_ms
             t2_in = "".join(in_tx).strip()
             t2_out = "".join(out_tx).strip()
-            print(f"PASS Turn 2 ({t2_ms:.0f} ms) | in={t2_in!r} | out={t2_out!r} | tools={tools} | audio_bytes={audio_bytes}")
+            print(f"PASS Turn 2 (total={t2_ms:.0f} ms | post_eos_ttfa_ms={t2_ttfa:.0f}) | in={t2_in!r} | out={t2_out!r} | tools={tools} | audio_bytes={audio_bytes}")
 
             if not t2_in and not t2_out and not tools:
                 print("FAIL: Turn 2 died silently!")

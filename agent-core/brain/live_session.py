@@ -69,7 +69,7 @@ def build_live_config(
                 start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_HIGH,
                 end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
                 prefix_padding_ms=300,
-                silence_duration_ms=420,
+                silence_duration_ms=750,
             )
         ),
         system_instruction=types.Content(
@@ -92,7 +92,7 @@ class HybridVadGate:
         self,
         *,
         speech_threshold_rms: float = 0.02,
-        end_silence_frames: int = 14,  # 14 * 20 ms = 280 ms
+        end_silence_frames: int = 26,  # 26 * 20 ms = 520 ms (won't chop commas/breaths)
         preroll_chunks: int = PREROLL_CHUNKS,
     ) -> None:
         self.speech_threshold_rms = speech_threshold_rms
@@ -186,7 +186,10 @@ class LiveSessionManager:
         self._duplex_task: asyncio.Task[None] | None = None
         self._tool_tasks: dict[str, asyncio.Task[None]] = {}
         self._video_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=4)
-        self._vad_gate = HybridVadGate()
+        eos_frames = max(1, int(round(config.vad_eos_ms / 20.0)))
+        self._vad_gate = HybridVadGate(end_silence_frames=eos_frames)
+        self._last_eos_ts: float = 0.0
+        self.last_post_eos_ttfa_ms: float | None = None
 
     @property
     def is_live_active(self) -> bool:
@@ -330,6 +333,9 @@ class LiveSessionManager:
 
             model_turn = getattr(server_content, "model_turn", None)
             parts = getattr(model_turn, "parts", None) or []
+            if parts and self._last_eos_ts > 0.0 and self.last_post_eos_ttfa_ms is None:
+                self.last_post_eos_ttfa_ms = (time.perf_counter() - self._last_eos_ts) * 1000.0
+                logger.info("Gemini Live post_eos_ttfa_ms=%.0f", self.last_post_eos_ttfa_ms)
             if self.on_audio:
                 for part in parts:
                     inline = getattr(part, "inline_data", None)
@@ -356,6 +362,8 @@ class LiveSessionManager:
                     audio=types.Blob(data=c, mime_type="audio/pcm;rate=16000")
                 )
             if emit_end:
+                self._last_eos_ts = time.perf_counter()
+                self.last_post_eos_ttfa_ms = None
                 await session.send_realtime_input(audio_stream_end=True)  # type: ignore[attr-defined]
 
     async def _video_uplink_loop(self, session: object) -> None:
@@ -380,6 +388,8 @@ class LiveSessionManager:
         session = self._active_session
         if session is None:
             return
+        self._last_eos_ts = time.perf_counter()
+        self.last_post_eos_ttfa_ms = None
         await session.send_realtime_input(audio_stream_end=True)  # type: ignore[attr-defined]
 
     async def send_video_frame(self, jpeg_bytes: bytes) -> None:

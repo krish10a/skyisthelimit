@@ -49,6 +49,9 @@ class Config:
     always_live_on_boot: bool = field(
         default_factory=lambda: os.getenv("ALWAYS_LIVE_ON_BOOT", "true").strip().lower() not in ("0", "false", "no")
     )
+    vad_eos_ms: int = field(
+        default_factory=lambda: int(os.getenv("VAD_EOS_MS", "520"))
+    )
     voice_echo_gate: bool = field(
         default_factory=lambda: os.getenv("VOICE_ECHO_GATE", "true").strip().lower() not in ("0", "false", "no")
     )

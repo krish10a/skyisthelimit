@@ -21,24 +21,27 @@ function Test-PortOpen([int]$Port) {
     }
 }
 
-# Start WinDriver if not already listening on :18789
-if (-not (Test-PortOpen 18789)) {
-    if (-not (Test-Path $WinDriverExe)) {
-        "[$(Get-Date -Format o)] Missing WinDriver.exe: $WinDriverExe" | Add-Content -Path $BootLog
-        exit 1
-    }
-    Start-Process -FilePath $WinDriverExe -WorkingDirectory (Split-Path -Parent $WinDriverExe) | Out-Null
-    for ($i = 0; $i -lt 50; $i++) {
-        if (Test-PortOpen 18789) { break }
-        Start-Sleep -Milliseconds 150
-    }
+# Clean up any stale/orphaned WinDriver.exe or daemon.py instances so launch always succeeds cleanly.
+Get-Process -Name "WinDriver" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "agent-core\\daemon\.py" } | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}
+Start-Sleep -Milliseconds 250
+
+if (-not (Test-Path $WinDriverExe)) {
+    "[$(Get-Date -Format o)] Missing WinDriver.exe: $WinDriverExe" | Add-Content -Path $BootLog
+    exit 1
 }
 
-# Start windowless daemon.py if not already listening on :18790
-if (-not (Test-PortOpen 18790)) {
-    if (-not (Test-Path $PythonwExe)) {
-        "[$(Get-Date -Format o)] Missing pythonw.exe: $PythonwExe" | Add-Content -Path $BootLog
-        exit 2
-    }
-    Start-Process -FilePath $PythonwExe -ArgumentList "`"$DaemonPy`"" -WorkingDirectory $RepoRoot -WindowStyle Hidden | Out-Null
+$wdProc = Start-Process -FilePath $WinDriverExe -WorkingDirectory (Split-Path -Parent $WinDriverExe) -PassThru
+for ($i = 0; $i -lt 50; $i++) {
+    if (Test-PortOpen 18789) { break }
+    Start-Sleep -Milliseconds 150
 }
+
+if (-not (Test-Path $PythonwExe)) {
+    "[$(Get-Date -Format o)] Missing pythonw.exe: $PythonwExe" | Add-Content -Path $BootLog
+    exit 2
+}
+
+Start-Process -FilePath $PythonwExe -ArgumentList "`"$DaemonPy`" --parent-pid $($wdProc.Id)" -WorkingDirectory $RepoRoot -WindowStyle Hidden | Out-Null

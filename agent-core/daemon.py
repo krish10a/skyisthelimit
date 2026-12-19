@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 import base64
+import ctypes
 import logging
 import sys
 import time
@@ -395,7 +397,37 @@ class AgentHub:
         await self.browser.stop()
 
 
+def is_pid_alive(pid: int) -> bool:
+    """Zero-dep Win32 check via OpenProcess + GetExitCodeProcess (STILL_ACTIVE=259)."""
+    if pid <= 0:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong(0)
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return bool(ok) and code.value == STILL_ACTIVE
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
+
+
+async def watch_parent_pid(parent_pid: int, shutdown_event: asyncio.Event, interval_s: float = 1.5) -> None:
+    while not shutdown_event.is_set():
+        if not is_pid_alive(parent_pid):
+            logger.warning("Parent WinDriver PID %d exited; shutting down daemon cleanly.", parent_pid)
+            shutdown_event.set()
+            return
+        await asyncio.sleep(interval_s)
+
+
 async def main() -> int:
+    parser = argparse.ArgumentParser(description="WinSkydive Daemon")
+    parser.add_argument("--parent-pid", type=int, default=0, help="Exit cleanly if parent WinDriver PID terminates")
+    args = parser.parse_args()
+
     log_dir = Path.home() / "AppData" / "Local" / "WinSkydive" / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
@@ -411,12 +443,19 @@ async def main() -> int:
         logger.warning("Another daemon instance appears to be running on :%d (%s)", config.browser_ws_port, exc)
         return 0
 
-    logger.info("WinSkydive v1.2.0 daemon ready | WinDriver=%s | port=%d", wd_status, hub.browser.port)
+    watchdog: asyncio.Task[None] | None = None
+    if args.parent_pid > 0:
+        watchdog = asyncio.create_task(watch_parent_pid(args.parent_pid, hub.shutdown_event), name="parent-watchdog")
+        logger.info("Parent-PID watchdog armed for WinDriver PID %d", args.parent_pid)
+
+    logger.info("WinSkydive v2.0.1 daemon ready | WinDriver=%s | port=%d", wd_status, hub.browser.port)
     try:
         await hub.shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
+        if watchdog and not watchdog.done():
+            watchdog.cancel()
         await hub.stop()
         logger.info("WinSkydive daemon exited cleanly.")
     return 0

@@ -237,12 +237,35 @@ public partial class PillWindow : Window
                 case "ui.quit":
                     QuitRequested?.Invoke();
                     break;
+
+                case "ui.js_error":
+                {
+                    JsErrorCount++;
+                    string msg = payload.TryGetProperty("message", out var me) ? me.GetString() ?? "" : "";
+                    LogWebViewError(msg);
+                    break;
+                }
             }
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[PillWindow] WebMessage error: {ex.Message}");
         }
+    }
+
+    private static void LogWebViewError(string message)
+    {
+        try
+        {
+            string logDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "WinSkydive",
+                "logs");
+            Directory.CreateDirectory(logDir);
+            string line = $"[{DateTime.UtcNow:O}] {message}{Environment.NewLine}";
+            File.AppendAllText(Path.Combine(logDir, "webview2_errors.log"), line);
+        }
+        catch { }
     }
 
     private void PushToUi(string channel, string? name, object? data)

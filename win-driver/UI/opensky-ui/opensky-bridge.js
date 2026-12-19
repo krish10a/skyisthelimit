@@ -10,6 +10,10 @@
 
   let currentSettings = {
     voice: true,
+    configured: true,
+    setup: false,
+    connected: true,
+    model: "WinSkydive Live · gemini-live-1",
     voice_mode: "live",
     show_reticles: true,
     echo_gate: true,
@@ -18,6 +22,19 @@
     voice_ready: true,
     live_active: false,
     hotkey: "Ctrl+Space",
+  };
+
+  // Forward JS errors to C# webview2_errors.log so UI issues are never silent.
+  window.addEventListener("error", (e) => {
+    post("ui.js_error", { message: String(e.message || e), source: e.filename || "", line: e.lineno || 0 });
+  });
+  window.addEventListener("unhandledrejection", (e) => {
+    post("ui.js_error", { message: String(e.reason || "unhandledrejection") });
+  });
+  const origConsoleError = console.error.bind(console);
+  console.error = (...args) => {
+    origConsoleError(...args);
+    post("ui.js_error", { message: args.map(String).join(" ").slice(0, 400) });
   };
 
   function post(type, payload) {
@@ -91,7 +108,11 @@
           return;
         }
         if (name === "models") {
-          resolve(["gemini-live-1", "gemini-3.5-flash-lite"]);
+          resolve(["WinSkydive Live · gemini-live-1", "gemini-3.5-flash-lite"]);
+          return;
+        }
+        if (name === "connect") {
+          resolve({ ok: true, connected: true });
           return;
         }
         if (name === "permissions") {

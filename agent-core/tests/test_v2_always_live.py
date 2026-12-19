@@ -107,3 +107,33 @@ async def test_session_resumption_handle_and_tool_cancellation() -> None:
     assert flushed == [True]
     await asyncio.sleep(0.01)
     assert slow_task.cancelled()
+
+
+def test_vad_does_not_chop_300ms_comma_pause() -> None:
+    gate = HybridVadGate(speech_threshold_rms=0.05, end_silence_frames=26, preroll_chunks=4)  # 520 ms
+    silence = np.zeros(320, dtype=np.int16).tobytes()
+    speech = (np.ones(320, dtype=np.int16) * 8000).tobytes()
+
+    # Speech starts
+    gate.process(speech)
+    # 15 frames * 20 ms = 300 ms comma pause -> MUST NOT end turn
+    for _ in range(15):
+        _, end = gate.process(silence)
+        assert end is False
+
+    # Resume speaking -> resets silence counter
+    gate.process(speech)
+
+    # Now 26 frames * 20 ms = 520 ms end-of-utterance pause -> MUST emit exactly one end
+    ends = [gate.process(silence)[1] for _ in range(26)]
+    assert sum(ends) == 1
+    assert ends[-1] is True
+
+
+async def test_parent_pid_watchdog_exits_when_parent_dead() -> None:
+    from daemon import watch_parent_pid
+
+    ev = asyncio.Event()
+    # PID 99999999 does not exist -> watchdog sets shutdown_event immediately
+    await asyncio.wait_for(watch_parent_pid(99999999, ev, interval_s=0.05), timeout=1.0)
+    assert ev.is_set()
