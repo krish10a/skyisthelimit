@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>WinSkydive</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 12px 14px;
+      width: 220px;
+      font-family: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+      background: #101318;
+      color: #f4f7fb;
+      font-size: 13px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: #f87171;
+      flex: none;
+    }
+    .dot.on {
+      background: #34d399;
+      box-shadow: 0 0 8px #34d39980;
+    }
+    .meta {
+      margin-top: 6px;
+      color: #8c9bae;
+      font-size: 11px;
+      font-family: "Cascadia Code", Consolas, monospace;
+    }
+    button {
+      margin-top: 10px;
+      width: 100%;
+      padding: 6px 10px;
+      border: 1px solid #2a3240;
+      border-radius: 6px;
+      background: #1a1f28;
+      color: #f4f7fb;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #242b38;
+      border-color: #00d1ff;
+    }
+  </style>
+</head>
+<body>
+  <div class="row">
+    <span id="dot" class="dot"></span>
+    <span id="status">Disconnected</span>
+  </div>
+  <div id="meta" class="meta">ws://127.0.0.1:18790</div>
+  <button id="reconnect" type="button">Reconnect</button>
+  <script src="popup.js"></script>
+</body>
+</html>

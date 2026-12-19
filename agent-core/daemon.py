@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from brain.grounder import VisionGrounder
+from brain.live_session import LiveSessionManager
+from brain.planner_sm import PlannerStateMachine
+from brain.router import LocalRouter
+from brain.tools import ToolExecutor
+from config import Config, load_config
+from ipc.browser_server import BrowserBridgeServer
+from ipc.windriver_client import WinDriverClient
+from mcp_bridge.client import McpBridge
+from safety.guardrails import Guardrails
+from telemetry import SessionAuditLogger
+from voice.audio_stream import AudioStreamManager
+from voice.vad_stt import LocalVoicePipeline, UtteranceResult
+
+logger = logging.getLogger("winskydive.daemon")
+
+
+class AgentHub:
+    """
+    Unified v1.0 event hub bridging:
+      - WinDriver WPF PillWindow + OverlayWindow + InputHooks push events
+      - BrowserBridgeServer (:18790)
+      - VoiceController: Mode A 'local' (CPU Silero VAD + sherpa-onnx) | Mode B 'live' (gemini-live-1 Audio + Screen)
+      - Gear 0 (LocalRouter) -> Gear 1 (gemini-live-1) -> Gear 2 (gemini-3.8-flash PlannerSM)
+    """
+
+    def __init__(self, config: Config, *, cli_confirm_fallback: bool = False) -> None:
+        self.config = config
+        self.cli_confirm_fallback = cli_confirm_fallback
+        self.guardrails = Guardrails(config)
+        self.router = LocalRouter(config)
+        self.audit = SessionAuditLogger()
+
+        # Live-updatable settings
+        self.voice_mode: str = "live" if config.voice_mode_default == "live" else "local"
+        self.show_reticles: bool = config.show_reticles
+        self.echo_gate: bool = config.voice_echo_gate
+
+        self.abort_event = asyncio.Event()
+        self._review_futures: dict[str, asyncio.Future[bool]] = {}
+        self._active_task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._live_streaming = False
+
+        self.audio = AudioStreamManager(echo_gate=self.echo_gate)
+        self.local_voice = LocalVoicePipeline(
+            preset=config.voice_stt_preset,
+            on_level=self._on_voice_level_sync,
+            on_utterance=self._on_local_utterance_sync,
+        )
+
+        self.browser = BrowserBridgeServer(
+            host=config.browser_ws_host,
+            port=config.browser_ws_port,
+            timeout_s=config.rpc_timeout_s,
+            on_status=self._on_browser_status,
+        )
+        self.windriver = WinDriverClient(
+            url=config.windriver_ws_url,
+            timeout_s=config.rpc_timeout_s,
+            on_event=self._on_windriver_event,
+        )
+        self.grounder = VisionGrounder(config)
+        self.mcp_bridge = McpBridge()
+        self.planner = PlannerStateMachine(
+            config=config,
+            windriver=self.windriver,
+            browser=self.browser,
+            guardrails=self.guardrails,
+            on_progress=self._on_planner_progress,
+            confirm_cb=self.request_review,
+            grounder=self.grounder,
+        )
+        self.tool_executor = ToolExecutor(
+            config=config,
+            windriver=self.windriver,
+            browser=self.browser,
+            guardrails=self.guardrails,
+            confirm_cb=lambda summary: self.request_review(summary, ""),
+            planner=self.planner,
+            grounder=self.grounder,
+            mcp_bridge=self.mcp_bridge,
+            abort_event=self.abort_event,
+        )
+        self.live = LiveSessionManager(
+            config=config,
+            tool_executor=self.tool_executor,
+            on_text=lambda s: print(s, end="", flush=True),
+            on_tool=lambda name, res, ms: print(
+                f"\n  [Gear 1 {config.gemini_live_model} | tool: {name} | ok={res.get('ok')} | {ms:.0f} ms]"
+            ),
+            on_audio=self.audio.enqueue_playback,
+            on_interrupted=self.audio.flush_playback,
+        )
+
+    def _on_browser_status(self, connected: bool, info: dict[str, Any]) -> None:
+        state = "Connected" if connected else "Disconnected"
+        ver = info.get("version", "")
+        print(f"\n[BrowserExt: {state}{' v' + ver if ver else ''}]")
+        if self._loop:
+            asyncio.run_coroutine_threadsafe(self._push_status(), self._loop)
+
+    def _on_voice_level_sync(self, rms: float, partial_text: str | None) -> None:
+        if self._loop and self.windriver.is_connected:
+            asyncio.run_coroutine_threadsafe(
+                self._safe_voice_level(rms, partial_text, self.voice_mode),
+                self._loop,
+            )
+
+    def _on_local_utterance_sync(self, utt: UtteranceResult) -> None:
+        logger.info("Local STT utterance: %r (decode_ms=%.1f, spec=%s)", utt.text, utt.decode_ms, utt.used_speculative)
+        if self._loop and utt.text.strip():
+            self._loop.call_soon_threadsafe(self.local_voice.stop_mic)
+            self._loop.call_soon_threadsafe(self.submit_command_background, utt.text.strip())
+
+    def _on_windriver_event(self, event: str, data: dict[str, Any]) -> None:
+        if event == "ui.command":
+            text = str(data.get("text") or "").strip()
+            if text:
+                logger.info("Pill command received: %s", text)
+                self.submit_command_background(text)
+        elif event == "ui.review_decision":
+            review_id = str(data.get("review_id") or "")
+            approved = bool(data.get("approved"))
+            fut = self._review_futures.pop(review_id, None)
+            if fut and not fut.done():
+                fut.set_result(approved)
+        elif event == "ui.voice_toggle":
+            asyncio.create_task(self.toggle_voice())
+        elif event == "ui.settings_changed":
+            self.apply_settings(data)
+            asyncio.create_task(self._push_status())
+        elif event == "screen.frame":
+            self.handle_screen_frame(data)
+        elif event == "user.interrupt":
+            reason = str(data.get("reason") or "user_input")
+            logger.warning("User interrupt received (%s)", reason)
+            self.abort_event.set()
+            self.audio.flush_playback()
+            for rid, fut in list(self._review_futures.items()):
+                self._review_futures.pop(rid, None)
+                if not fut.done():
+                    fut.set_result(False)
+            asyncio.create_task(self._safe_overlay_clear())
+            asyncio.create_task(self._safe_ui_state("idle", "Paused — you took control", None))
+        elif event == "user.abort":
+            source = str(data.get("source") or "unknown")
+            logger.warning("Abort received from %s", source)
+            self.abort_event.set()
+            self.audio.flush_playback()
+            for rid, fut in list(self._review_futures.items()):
+                self._review_futures.pop(rid, None)
+                if not fut.done():
+                    fut.set_result(False)
+            asyncio.create_task(self.stop_voice())
+            asyncio.create_task(self._safe_overlay_clear())
+            asyncio.create_task(self._safe_ui_state("idle", "Aborted", None))
+
+    def apply_settings(self, data: dict[str, Any]) -> None:
+        if data.get("voice_mode") in ("local", "live"):
+            self.voice_mode = str(data["voice_mode"])
+        if isinstance(data.get("show_reticles"), bool):
+            self.show_reticles = data["show_reticles"]
+        if isinstance(data.get("echo_gate"), bool):
+            self.echo_gate = data["echo_gate"]
+            self.audio.echo_gate = self.echo_gate
+
+    def handle_screen_frame(self, data: dict[str, Any]) -> None:
+        """Forward only non-redacted screen frames to active gemini-live-1 session."""
+        if data.get("redacted"):
+            logger.info("Privacy Shield: dropped redacted screen.frame (%s)", data.get("process"))
+            return
+        b64 = data.get("jpeg_b64")
+        if not b64 or not self.live.is_live_active:
+            return
+        try:
+            jpeg_bytes = base64.b64decode(b64)
+            asyncio.create_task(self.live.send_video_frame(jpeg_bytes))
+        except Exception as exc:
+            logger.warning("Failed to forward screen.frame: %s", exc)
+
+    async def toggle_voice(self) -> None:
+        if self.local_voice.is_listening or self._live_streaming:
+            await self.stop_voice()
+            return
+
+        if self.voice_mode == "live":
+            if not self.config.gemini_api_key:
+                await self._safe_ui_state("error", "Set GEMINI_API_KEY for Skydive Live", "Live")
+                return
+            self._live_streaming = True
+            await self._safe_ui_state("listening", "Live…", "Live")
+            try:
+                await self.windriver.screen_start_stream(max_fps=1.0, max_width=1024, quality=65)
+            except Exception as exc:
+                logger.warning("Could not start screen stream: %s", exc)
+            await self._push_status()
+        else:
+            try:
+                if not self.local_voice.is_ready:
+                    await self._safe_ui_state("busy", "Loading CPU voice model…", "Voice")
+                    await asyncio.to_thread(self.local_voice.load_models)
+                self.local_voice.start_mic()
+                await self._safe_ui_state("listening", "", "Local")
+                await self._push_status()
+            except Exception as exc:
+                logger.error("Failed to start local voice: %s", exc)
+                await self._safe_ui_state("error", f"Voice error: {str(exc)[:40]}", "Voice")
+
+    async def stop_voice(self) -> None:
+        self.local_voice.stop_mic()
+        if self._live_streaming:
+            self._live_streaming = False
+            self.audio.stop()
+            try:
+                if self.windriver.is_connected:
+                    await self.windriver.screen_stop_stream()
+            except Exception:
+                pass
+        await self._safe_ui_state("idle", None, None)
+        await self._push_status()
+
+    async def _push_status(self) -> None:
+        if not self.windriver.is_connected:
+            return
+        try:
+            await self.windriver.ui_update_status(
+                browser_connected=self.browser.is_connected,
+                voice_ready=self.local_voice.is_ready,
+                voice_mode=self.voice_mode,
+                live_active=self._live_streaming,
+                show_reticles=self.show_reticles,
+                echo_gate=self.echo_gate,
+            )
+        except Exception:
+            pass
+
+    async def _safe_voice_level(self, rms: float, partial_text: str | None, mode: str) -> None:
+        if not self.windriver.is_connected:
+            return
+        try:
+            await self.windriver.ui_set_voice_level(rms, partial_text, mode)
+        except Exception:
+            pass
+
+    async def _on_planner_progress(self, status_text: str) -> None:
+        await self._safe_ui_state("busy", status_text, "Gear 2")
+
+    async def _safe_ui_state(self, state: str, status_text: str | None = None, gear: str | None = None) -> None:
+        if not self.windriver.is_connected:
+            return
+        try:
+            await self.windriver.ui_set_state(state, status_text=status_text, gear=gear)
+        except Exception:
+            pass
+
+    async def _safe_overlay_clear(self) -> None:
+        if not self.windriver.is_connected:
+            return
+        try:
+            await self.windriver.overlay_clear()
+        except Exception:
+            pass
+
+    async def request_review(self, summary: str, detail: str = "") -> bool:
+        review_id = f"rev_{uuid.uuid4().hex[:8]}"
+        if self.windriver.is_connected:
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[bool] = loop.create_future()
+            self._review_futures[review_id] = fut
+            try:
+                res = await self.windriver.ui_show_review(review_id, summary, detail or None, tier=2)
+                if res.get("shown"):
+                    return await asyncio.wait_for(fut, timeout=120.0)
+            except Exception as exc:
+                self._review_futures.pop(review_id, None)
+                logger.warning("WPF review sheet failed (%s); falling back.", exc)
+
+        if self.cli_confirm_fallback:
+            loop = asyncio.get_running_loop()
+            ans = await loop.run_in_executor(
+                None,
+                lambda: input(f"\n[Tier 2 Confirm] {summary} — Allow once? (y/N): "),
+            )
+            return ans.strip().lower() in ("y", "yes")
+        return False
+
+    def submit_command_background(self, text: str) -> None:
+        if self._active_task and not self._active_task.done():
+            self.abort_event.set()
+            self._active_task.cancel()
+        self._active_task = asyncio.create_task(self.handle_command(text), name="hub-command")
+
+    async def handle_command(self, user_text: str) -> None:
+        self.abort_event.clear()
+        t0 = time.perf_counter()
+
+        local = self.router.route(user_text)
+        if local is not None:
+            await self._safe_ui_state("busy", local.description, "Gear 0")
+            res = await self.tool_executor.execute(local.tool, local.args)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            print(f"[Gear 0 Local | {local.tool} | {elapsed_ms:.0f} ms] ok={res.get('ok')}")
+            if res.get("ok"):
+                print(f"  {res.get('result')}")
+                self.audit.log(gear="0", command=user_text, tools=[local.tool], elapsed_ms=elapsed_ms, status="ok")
+                await self._safe_ui_state("idle", None, None)
+            else:
+                err_msg = str(res.get("error") or "Error")
+                print(f"  ERROR: {err_msg} {res.get('message', '')}")
+                self.audit.log(
+                    gear="0",
+                    command=user_text,
+                    tools=[local.tool],
+                    elapsed_ms=elapsed_ms,
+                    status="blocked" if "BLOCKED_" in err_msg else "error",
+                    error=err_msg,
+                    redacted="BLOCKED_PRIVACY" in err_msg,
+                )
+                await self._safe_ui_state("error", err_msg, "Gear 0")
+            return
+
+        if not self.config.gemini_api_key:
+            msg = "Set GEMINI_API_KEY in .env to run Gear 1/2 goals."
+            print(f"[Gear 1 Unavailable] {msg}")
+            await self._safe_ui_state("error", msg, "Gear 1")
+            return
+
+        try:
+            await self._safe_ui_state("busy", user_text[:48], "Gear 1")
+            print(f"[Gear 1 {self.config.gemini_live_model}] ", end="", flush=True)
+            await self.live.run_turn(user_text)
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            print(f"\n[Gear 1 Done | {elapsed_ms:.0f} ms]")
+            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="ok")
+            await self._safe_ui_state("idle", None, None)
+        except Exception as exc:
+            logger.exception("Command execution failed")
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="error", error=str(exc))
+            print(f"\n[Gear 1 Error] {exc}")
+            await self._safe_ui_state("error", str(exc)[:60], "Gear 1")
+
+    async def start(self) -> str:
+        self._loop = asyncio.get_running_loop()
+        mcp_count = await self.mcp_bridge.load_and_start()
+        if mcp_count:
+            logger.info("Loaded %d MCP tool(s) from mcp_servers.json", mcp_count)
+        await self.browser.start()
+        try:
+            await self.windriver.connect(timeout_s=3.0)
+            ping = await self.windriver.ping()
+            await self._push_status()
+            return f"OK | {ping.get('indexed_apps', 0)} apps indexed | {ping.get('dpi_mode', '')}"
+        except Exception as exc:
+            return f"Offline ({exc})"
+
+    async def stop(self) -> None:
+        await self.stop_voice()
+        if self._active_task and not self._active_task.done():
+            self.abort_event.set()
+            self._active_task.cancel()
+        await self.mcp_bridge.close_all()
+        await self.windriver.close()
+        await self.browser.stop()
+
+
+async def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    config = load_config()
+    hub = AgentHub(config, cli_confirm_fallback=False)
+    wd_status = await hub.start()
+    print("=" * 64)
+    print(" WinSkydive v1.0 Daemon (Pill + Voice + Live Screen)")
+    print(f" [WinDriver: {wd_status}]")
+    print(f" [BrowserExt: ws://{config.browser_ws_host}:{hub.browser.port}]")
+    print(f" [Voice: {hub.voice_mode} | STT={config.voice_stt_preset} (CPU)]")
+    print(f" [Gear 1: {config.gemini_live_model} | Gear 2: {config.gemini_planner_model}]")
+    print(" Hotkeys: Ctrl+Space (Pill) | Ctrl+Shift+Space (Voice) | Esc / 2×Esc (Abort)")
+    print("=" * 64)
+    try:
+        await asyncio.Event().wait()
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await hub.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
