@@ -49,7 +49,12 @@ def build_live_config(mcp_bridge: object | None = None) -> types.LiveConnectConf
 
 
 class LiveSessionManager:
-    """Gear 1 gemini-live-1 WebSocket session with non-blocking tool dispatch & GoAway reconnect."""
+    """
+    Gear 1 gemini-live-1 WebSocket session with:
+      - Persistent warm connection reuse across consecutive turns (v1.1.0)
+      - Transparent auto-reconnect on idle disconnect, GoAway, or socket drop
+      - Multi-turn NON_BLOCKING tool chaining (max_tool_rounds=12)
+    """
 
     def __init__(
         self,
@@ -67,11 +72,42 @@ class LiveSessionManager:
         self.on_audio = on_audio
         self.on_interrupted = on_interrupted
         self._client: genai.Client | None = None
+        self._session_cm: object | None = None
         self._active_session: object | None = None
+        self._turn_lock = asyncio.Lock()
 
     @property
     def is_live_active(self) -> bool:
         return self._active_session is not None
+
+    async def ensure_connected(self) -> object:
+        if self._active_session is not None:
+            return self._active_session
+        if self._client is None:
+            self._client = build_live_client(self.config)
+        live_cfg = build_live_config(getattr(self.tool_executor, "mcp_bridge", None))
+        cm = self._client.aio.live.connect(model=self.config.gemini_live_model, config=live_cfg)
+        session = await asyncio.wait_for(cm.__aenter__(), timeout=self.config.live_connect_timeout_s)
+        self._session_cm = cm
+        self._active_session = session
+        logger.info("Connected warm Gemini Live session (%s)", self.config.gemini_live_model)
+        return session
+
+    async def warm_connect(self) -> None:
+        try:
+            await self.ensure_connected()
+        except Exception as exc:
+            logger.warning("Warm connect failed (will retry on turn): %s", exc)
+
+    async def close(self) -> None:
+        cm = self._session_cm
+        self._session_cm = None
+        self._active_session = None
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
     async def send_audio_chunk(self, pcm_16k_bytes: bytes) -> None:
         session = self._active_session
@@ -100,42 +136,30 @@ class LiveSessionManager:
 
     async def probe_handshake(self) -> dict[str, str]:
         """Quick connection handshake check against gemini-live-1 (v1beta, MINIMAL)."""
-        client = build_live_client(self.config)
-        live_cfg = build_live_config(getattr(self.tool_executor, "mcp_bridge", None))
         t0 = time.perf_counter()
-        async with asyncio.timeout(self.config.live_connect_timeout_s):
-            async with client.aio.live.connect(model=self.config.gemini_live_model, config=live_cfg):
-                elapsed_ms = (time.perf_counter() - t0) * 1000
-                return {
-                    "status": "ok",
-                    "model": self.config.gemini_live_model,
-                    "api_version": "v1beta",
-                    "thinking_level": "MINIMAL",
-                    "elapsed_ms": f"{elapsed_ms:.1f}",
-                }
+        await self.ensure_connected()
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        return {
+            "status": "ok",
+            "model": self.config.gemini_live_model,
+            "api_version": "v1beta",
+            "thinking_level": "MINIMAL",
+            "elapsed_ms": f"{elapsed_ms:.1f}",
+        }
 
     async def run_turn(self, user_prompt: str, max_reconnects: int = 1) -> str:
-        """Send one user goal to gemini-live-1, execute chained NON_BLOCKING tools, return transcript."""
-        if self._client is None:
-            self._client = build_live_client(self.config)
-        live_cfg = build_live_config(getattr(self.tool_executor, "mcp_bridge", None))
+        """Send one user goal over the persistent warm session (auto-reconnecting on drop/GoAway)."""
+        async with self._turn_lock:
+            transcript_parts: list[str] = []
+            attempt = 0
 
-        transcript_parts: list[str] = []
-        attempt = 0
+            while True:
+                reconnect_requested = False
+                pending_tasks: set[asyncio.Task[None]] = set()
 
-        while True:
-            reconnect_requested = False
-            pending_tasks: set[asyncio.Task[None]] = set()
-            awaiting_followup = False
-            saw_followup_content = False
-
-            try:
-                async with self._client.aio.live.connect(
-                    model=self.config.gemini_live_model,
-                    config=live_cfg,
-                ) as session:
-                    self._active_session = session
-                    await session.send_client_content(
+                try:
+                    session = await self.ensure_connected()
+                    await session.send_client_content(  # type: ignore[attr-defined]
                         turns=types.Content(
                             role="user",
                             parts=[types.Part.from_text(text=user_prompt)],
@@ -143,21 +167,18 @@ class LiveSessionManager:
                         turn_complete=True,
                     )
 
-                    # In google-genai, session.receive() yields events for ONE server turn and exits on turn_complete.
-                    # Loop until the model completes a turn with zero pending/recent tool calls.
+                    # session.receive() yields events for ONE server turn and ends on turn_complete.
                     max_tool_rounds = 12
                     for _round in range(max_tool_rounds):
                         round_had_tool_call = False
                         round_had_text = False
 
-                        async for response in session.receive():
-                            # Handle GoAway cleanly with reconnect.
+                        async for response in session.receive():  # type: ignore[attr-defined]
                             if getattr(response, "go_away", None) is not None:
                                 logger.warning("Gemini Live received GoAway; scheduling reconnect.")
                                 reconnect_requested = True
                                 break
 
-                            # Handle tool calls WITHOUT blocking the receive loop.
                             tool_call = getattr(response, "tool_call", None)
                             if tool_call and getattr(tool_call, "function_calls", None):
                                 round_had_tool_call = True
@@ -169,7 +190,6 @@ class LiveSessionManager:
                                     pending_tasks.add(task)
                                     task.add_done_callback(pending_tasks.discard)
 
-                            # Route audio PCM (if Live Audio callback set) & handle barge-in interrupted.
                             server_content = getattr(response, "server_content", None)
                             if server_content is not None:
                                 if getattr(server_content, "interrupted", False) and self.on_interrupted:
@@ -197,28 +217,30 @@ class LiveSessionManager:
                         if pending_tasks:
                             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
-                        # Continue receiving the model's follow-up turn after tool execution.
                         if round_had_tool_call:
                             continue
 
-                        # If we got neither a tool call nor final text, stop cleanly.
                         if round_had_text or not round_had_tool_call:
                             break
 
-            except Exception:
-                for t in pending_tasks:
-                    t.cancel()
-                raise
-            finally:
-                self._active_session = None
+                except Exception as exc:
+                    for t in pending_tasks:
+                        t.cancel()
+                    await self.close()
+                    if attempt < max_reconnects:
+                        attempt += 1
+                        logger.warning("Gemini Live turn dropped (%s); reconnecting (%d/%d)...", exc, attempt, max_reconnects)
+                        continue
+                    raise
 
-            if reconnect_requested and attempt < max_reconnects:
-                attempt += 1
-                logger.info("Reconnecting Gemini Live session (attempt %d/%d)...", attempt, max_reconnects)
-                continue
-            break
+                if reconnect_requested and attempt < max_reconnects:
+                    attempt += 1
+                    await self.close()
+                    logger.info("Reconnecting Gemini Live session (attempt %d/%d)...", attempt, max_reconnects)
+                    continue
+                break
 
-        return "".join(transcript_parts).strip()
+            return "".join(transcript_parts).strip()
 
     async def _execute_and_reply(self, session: object, fc: types.FunctionCall) -> None:
         t0 = time.perf_counter()

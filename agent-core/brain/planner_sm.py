@@ -135,16 +135,25 @@ class PlannerStateMachine:
             "Create a concise Windows desktop automation plan (max 8 sub-goals) using the lowest "
             "deterministic rung ('os' for app launch/focus, 'browser' for web tabs/DOM, 'uia' for native controls).\n\n"
             f"GOAL: {goal}\n"
-            f"CURRENT_CONTEXT: {json.dumps(context, default=str)[:4000]}"
+            f"CURRENT_CONTEXT: {json.dumps(context, default=str)[:3000]}"
         )
-        resp = await self._client.aio.models.generate_content(
-            model=self.config.gemini_planner_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=TaskPlan,
+        t0 = time.perf_counter()
+        resp = await asyncio.wait_for(
+            self._client.aio.models.generate_content(
+                model=self.config.gemini_planner_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=TaskPlan,
+                    max_output_tokens=1024,
+                ),
             ),
+            timeout=15.0,
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        um = getattr(resp, "usage_metadata", None)
+        thoughts = getattr(um, "thoughts_token_count", None) if um else None
+        logger.info("Gear 2 PLAN model=%s elapsed_ms=%.0f thoughts=%s", self.config.gemini_planner_model, elapsed_ms, thoughts)
         if not resp.text:
             raise RuntimeError("Planner returned empty response.")
         return TaskPlan.model_validate_json(resp.text)
@@ -155,16 +164,25 @@ class PlannerStateMachine:
         prompt = (
             "Did the following desktop sub-goal succeed based on the observed state?\n"
             f"SUB_GOAL: {step.model_dump_json()}\n"
-            f"OBSERVED_STATE: {json.dumps(state, default=str)[:3000]}"
+            f"OBSERVED_STATE: {json.dumps(state, default=str)[:2500]}"
         )
-        resp = await self._client.aio.models.generate_content(
-            model=self.config.gemini_planner_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_schema=VerifyResult,
+        t0 = time.perf_counter()
+        resp = await asyncio.wait_for(
+            self._client.aio.models.generate_content(
+                model=self.config.gemini_verify_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=VerifyResult,
+                    max_output_tokens=256,
+                ),
             ),
+            timeout=15.0,
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        um = getattr(resp, "usage_metadata", None)
+        thoughts = getattr(um, "thoughts_token_count", None) if um else None
+        logger.info("Gear 2 VERIFY model=%s elapsed_ms=%.0f thoughts=%s", self.config.gemini_verify_model, elapsed_ms, thoughts)
         if not resp.text:
             return VerifyResult(passed=False, reason="Empty verifier response")
         return VerifyResult.model_validate_json(resp.text)

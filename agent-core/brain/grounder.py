@@ -196,12 +196,16 @@ class VisionGrounder:
             "Accept": "application/json",
             "Content-Type": "application/json",
         }
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            t0 = __import__("time").perf_counter()
             resp = await client.post(self.config.nvidia_base_url, json=payload, headers=headers)
             resp.raise_for_status()
             data = resp.json()
+            elapsed_ms = (__import__("time").perf_counter() - t0) * 1000
             content = data["choices"][0]["message"]["content"]
-            return parse_grounding_payload(content, capture_rect, provider=f"nvidia:{self.config.nvidia_grounder_model}")
+            provider = f"nvidia:{self.config.nvidia_grounder_model}"
+            logger.info("Rung 3 grounder provider=%s elapsed_ms=%.0f", provider, elapsed_ms)
+            return parse_grounding_payload(content, capture_rect, provider=provider)
 
     async def _locate_gemini(
         self,

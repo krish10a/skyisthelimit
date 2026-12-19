@@ -17,7 +17,12 @@ class Config:
         default_factory=lambda: os.getenv("GEMINI_LIVE_MODEL", "gemini-live-1").strip() or "gemini-live-1"
     )
     gemini_planner_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_PLANNER_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+        default_factory=lambda: os.getenv("GEMINI_PLANNER_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite"
+    )
+    gemini_verify_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_VERIFY_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite"
     )
     nvidia_api_key: str = field(default_factory=lambda: os.getenv("NVIDIA_API_KEY", "").strip())
     nvidia_base_url: str = field(
@@ -29,8 +34,8 @@ class Config:
         or "qwen/qwen4-35b-a3b"
     )
     grounder_fallback_model: str = field(
-        default_factory=lambda: os.getenv("GROUNDER_FALLBACK_MODEL", "gemini-3.8-flash").strip()
-        or "gemini-3.8-flash"
+        default_factory=lambda: os.getenv("GROUNDER_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
+        or "gemini-3.5-flash-lite"
     )
     voice_stt_preset: str = field(
         default_factory=lambda: os.getenv("VOICE_STT_PRESET", "moonshine_tiny").strip() or "moonshine_tiny"

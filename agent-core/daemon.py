@@ -376,6 +376,7 @@ class AgentHub:
             self.abort_event.set()
             self._active_task.cancel()
         await self.mcp_bridge.close_all()
+        await self.live.close()
         await self.windriver.close()
         await self.browser.stop()
 
