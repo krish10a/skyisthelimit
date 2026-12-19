@@ -44,8 +44,10 @@ Both sockets bind **strictly to `127.0.0.1`** (never `0.0.0.0`).
 - `app.list` → `{ apps: [...], windows: [...] }`
 - `app.reindex` → refreshes `%LOCALAPPDATA%\WinSkydive\apps_cache.json`
 - `app.launch_or_focus` (`{ query }`) → `{ status: "focused"|"launched", hwnd, title, process, app_id, elapsed_ms }`
+- `app.close` (`{ query, force?, close_all? }`) → 3-stage verified closer (`WM_CLOSE` → save-dialog guard `prompt_blocked` → real UWP child PID close); hard-protects `WinDriver`, shell desktop/taskbar, and system procs
 - `window.list` → live non-cloaked visible top-level windows
 - `window.focus` (`{ hwnd }` or `{ query }`) → focuses window reliably
+- `window.close` (`{ hwnd?, force? }`) → closes a specific top-level window (or foreground if omitted)
 - `window.get_foreground` → `{ hwnd, title, process, pid }`
 - `uia.snapshot` (`{ hwnd?, max_nodes?, max_controls?, timeout_ms? }`) → `{ snapshot_id, hwnd, process, title, elapsed_ms, truncated, nodes_visited, controls: [...] }`
 - `uia.act` (`{ snapshot_id, ref, action, text?, enter?, allow_focus_type? }`) → `{ ok, status, method_used, error?, rect?, elapsed_ms }`
@@ -79,7 +81,9 @@ Both sockets bind **strictly to `127.0.0.1`** (never `0.0.0.0`).
 
 ### WinDriver Push Events (`:18789` → AgentCore)
 - `driver.ready` → `{ status, elevated, dpi_mode, indexed_apps }`
+- `driver.log` → `{ level, event, category?, message }` (forwarded from rotating `%LOCALAPPDATA%\WinSkydive\logs\windriver.log`)
 - `ui.command` → `{ text }`
+- `ui.button_click` → `{ button, ... }` (button click telemetry)
 - `ui.review_decision` → `{ review_id, approved }`
 - `ui.voice_toggle` → `{ source: "button" | "hotkey" | "tray" }`
 - `ui.settings_changed` → `{ voice_mode?, show_reticles?, echo_gate? }`

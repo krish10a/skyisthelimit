@@ -23,6 +23,21 @@ _OPEN_APP_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FORCE_CLOSE_APP_RE = re.compile(
+    r"^(?:force\s+close|force\s+quit|kill)\s+(?:the\s+)?([a-z0-9][a-z0-9 .+\-]{0,40}?)(?:\s+(?:app|window))?$",
+    re.IGNORECASE,
+)
+
+_CLOSE_APP_RE = re.compile(
+    r"^(?:close|quit|exit|shut\s+down)\s+(?:the\s+)?([a-z0-9][a-z0-9 .+\-]{0,40}?)(?:\s+(?:app|window))?$",
+    re.IGNORECASE,
+)
+
+_CLOSE_ACTIVE_RE = re.compile(
+    r"^(?:close|quit|exit)\s+(?:this|active|current)(?:\s+window)?$",
+    re.IGNORECASE,
+)
+
 _OPEN_NEW_TAB_RE = re.compile(
     r"^(?:open|launch|go\s+to)\s+(?:the\s+)?([a-z0-9]+)(?:\s+in\s+(?:a\s+)?new\s+tab)?$",
     re.IGNORECASE,
@@ -111,6 +126,39 @@ class LocalRouter:
                     args={"url": url, "active": True, "wait_for_load": True},
                     description=f"open {target_key} ({url})",
                 )
+
+        # Single-intent active window close (e.g., "close this window", "close active window")
+        if _CLOSE_ACTIVE_RE.match(cleaned):
+            return LocalRoute(
+                tool="app_close",
+                args={"query": "active", "force": False},
+                description="close active window",
+            )
+
+        # Single-intent force close (e.g., "force close Notepad") -> routed through Tier 2 guardrail
+        fclose_match = _FORCE_CLOSE_APP_RE.match(cleaned)
+        if fclose_match:
+            query = fclose_match.group(1).strip()
+            if query.lower() in ("this", "active", "current"):
+                query = "active"
+            return LocalRoute(
+                tool="app_close",
+                args={"query": query, "force": True},
+                description=f"force close {query}",
+            )
+
+        # Single-intent graceful close (e.g., "close WhatsApp", "quit Notepad", "exit Chrome")
+        close_match = _CLOSE_APP_RE.match(cleaned)
+        if close_match:
+            query = close_match.group(1).strip()
+            # Exclude "close tab" / "close browser tab" so those fall through to browser control
+            if "tab" in query.lower():
+                return None
+            return LocalRoute(
+                tool="app_close",
+                args={"query": query, "force": False},
+                description=f"close {query}",
+            )
 
         # Single-intent app launch/focus (e.g., "open WhatsApp", "switch to VS Code")
         app_match = _OPEN_APP_RE.match(cleaned)

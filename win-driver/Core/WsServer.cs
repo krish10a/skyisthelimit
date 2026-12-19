@@ -231,9 +231,11 @@ public sealed class WsServer : IDisposable
                 },
                 "app.reindex" => new { indexed_apps = await _indexer.ReindexAsync().ConfigureAwait(false) },
                 "app.launch_or_focus" => await HandleLaunchOrFocusAsync(req.Params).ConfigureAwait(false),
+                "app.close" => await HandleAppCloseAsync(req.Params).ConfigureAwait(false),
                 "window.list" => _windows.ListWindows(),
                 "window.get_foreground" => _windows.GetForeground(),
                 "window.focus" => HandleWindowFocus(req.Params),
+                "window.close" => await HandleWindowCloseAsync(req.Params).ConfigureAwait(false),
 
                 // Milestone 2: Native UIA3 Worker
                 "uia.snapshot" => await HandleUiaSnapshotAsync(req.Params).ConfigureAwait(false),
@@ -280,11 +282,14 @@ public sealed class WsServer : IDisposable
             };
 
             sw.Stop();
+            if (req.Method is not ("system.ping" or "ui.set_voice_level"))
+                DriverLogger.Info("rpc.ok", $"{req.Method} ({sw.ElapsedMilliseconds} ms)", new { method = req.Method, elapsed_ms = sw.ElapsedMilliseconds });
             return RpcResponse.Success(req.Id, result);
         }
         catch (Exception ex)
         {
             sw.Stop();
+            DriverLogger.Error("rpc.err", $"{req.Method}: {ex.Message}", new { method = req.Method, elapsed_ms = sw.ElapsedMilliseconds, error = ex.Message });
             Console.Error.WriteLine($"[WsServer] method={req.Method} elapsed_ms={sw.ElapsedMilliseconds} error={ex.Message}");
             return RpcResponse.Fail(req.Id, ex.Message);
         }
@@ -295,6 +300,24 @@ public sealed class WsServer : IDisposable
         var query = GetStringParam(p, "query")
             ?? throw new ArgumentException("Missing required param: query");
         return await _launcher.LaunchOrFocusAsync(query).ConfigureAwait(false);
+    }
+
+    private async Task<CloseResult> HandleAppCloseAsync(JsonElement? p)
+    {
+        var query = GetStringParam(p, "query")
+            ?? throw new ArgumentException("Missing required param: query");
+        bool force = GetBoolParam(p, "force") ?? false;
+        bool closeAll = GetBoolParam(p, "close_all") ?? true;
+        return await _windows.CloseAppAsync(query, force, closeAll).ConfigureAwait(false);
+    }
+
+    private async Task<CloseResult> HandleWindowCloseAsync(JsonElement? p)
+    {
+        bool force = GetBoolParam(p, "force") ?? false;
+        long? hwnd = GetLongParam(p, "hwnd");
+        if (hwnd is > 0)
+            return await _windows.CloseWindowByHwndAsync(hwnd.Value, force).ConfigureAwait(false);
+        return await _windows.CloseAppAsync("active", force, closeAll: false).ConfigureAwait(false);
     }
 
     private object HandleWindowFocus(JsonElement? p)

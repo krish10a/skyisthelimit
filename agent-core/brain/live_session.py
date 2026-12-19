@@ -14,12 +14,16 @@ from google.genai import types
 
 from brain.tools import ToolExecutor, build_function_declarations
 from config import Config
+from telemetry import trace_event
 
 logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 CHUNK_BYTES_20MS = 640  # 320 samples * 2 bytes (int16)
 PREROLL_CHUNKS = 16     # 16 * 20 ms = 320 ms rolling pre-roll
+
+_RECONNECT_BACKOFFS = (0.5, 1.0, 2.0, 5.0)
+_MAX_BACKOFF_S = 15.0
 
 SYSTEM_INSTRUCTION = """You are WinSkydive, a fast, autonomous Windows 11 desktop copilot.
 - Chain tools autonomously without asking the user to click intermediate icons or confirm simple navigation.
@@ -30,6 +34,7 @@ SYSTEM_INSTRUCTION = """You are WinSkydive, a fast, autonomous Windows 11 deskto
   4. Find the prompt textbox ref and call browser_act(tab_id=..., ref=..., action="type", text="X", enter=true)
   5. Confirm the action result concisely in 1-2 short sentences.
 - For desktop apps (e.g., WhatsApp, VS Code, Chrome, Notepad), call app_launch_or_focus.
+- To close any application or window, ALWAYS call app_close(query=...) directly. Never use Alt+F4 or try to click the window X button unless app_close explicitly reports a save dialog you need to interact with.
 - Never guess screen coordinates. If a tool returns an error, report it clearly and suggest the fix."""
 
 
@@ -179,6 +184,7 @@ class LiveSessionManager:
         self._session_cm: object | None = None
         self._active_session: object | None = None
         self._resume_handle: str | None = None
+        self._connected_at: float = 0.0
         self._turn_lock = asyncio.Lock()
 
         # Full-duplex state
@@ -208,12 +214,54 @@ class LiveSessionManager:
             getattr(self.tool_executor, "mcp_bridge", None),
             resume_handle=self._resume_handle,
         )
+        t0 = time.perf_counter()
         cm = self._client.aio.live.connect(model=self.config.gemini_live_model, config=live_cfg)
         session = await asyncio.wait_for(cm.__aenter__(), timeout=self.config.live_connect_timeout_s)
         self._session_cm = cm
         self._active_session = session
-        logger.info("Connected Gemini Live session (%s, resumed=%s)", self.config.gemini_live_model, bool(self._resume_handle))
+        self._connected_at = time.perf_counter()
+        elapsed_ms = (self._connected_at - t0) * 1000.0
+        logger.info("Connected Gemini Live session (%s, resumed=%s, %.0fms)", self.config.gemini_live_model, bool(self._resume_handle), elapsed_ms)
+        trace_event(
+            "live",
+            "connected",
+            elapsed_ms=elapsed_ms,
+            data={"model": self.config.gemini_live_model, "resumed": bool(self._resume_handle)},
+        )
         return session
+
+    def _should_clear_resume_handle(self, exc: Exception, session_age_s: float) -> bool:
+        """Clear stale resumption handle on 1008 or immediate disconnect (< 2s)."""
+        msg = str(exc).lower()
+        code = getattr(exc, "code", None)
+        if code == 1008 or "1008" in msg or "policy" in msg or "inactivity" in msg:
+            return True
+        if session_age_s < 2.0 and self._resume_handle:
+            return True
+        return False
+
+    def _compute_backoff_s(self, consecutive_failures: int) -> float:
+        idx = min(max(0, consecutive_failures - 1), len(_RECONNECT_BACKOFFS) - 1)
+        return min(_MAX_BACKOFF_S, _RECONNECT_BACKOFFS[idx])
+
+    async def _reset_session(self, exc: Exception | None = None) -> float:
+        """Safely tear down active session and clear stale resume handle if needed. Returns session age in seconds."""
+        age_s = (time.perf_counter() - self._connected_at) if self._connected_at > 0 else 999.0
+        if exc is not None and self._should_clear_resume_handle(exc, age_s):
+            logger.info("Clearing stale Gemini Live resume handle (reason=%s, age=%.2fs)", type(exc).__name__, age_s)
+            trace_event("live", "resume_handle_cleared", level="WARN", data={"reason": str(exc)[:180], "age_s": round(age_s, 2)})
+            self._resume_handle = None
+
+        cm = self._session_cm
+        self._session_cm = None
+        self._active_session = None
+        self._connected_at = 0.0
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+        return age_s
 
     async def warm_connect(self) -> None:
         try:
@@ -250,9 +298,11 @@ class LiveSessionManager:
         self._duplex_task = asyncio.create_task(self._duplex_supervisor(audio_queue), name="gemini-live-duplex")
 
     async def _duplex_supervisor(self, audio_queue: asyncio.Queue[bytes]) -> None:
+        consecutive_failures = 0
         while not self._stop_event.is_set():
             try:
                 session = await self.ensure_connected()
+                consecutive_failures = 0
                 recv_task = asyncio.create_task(self._receive_loop(session), name="live-recv")
                 audio_task = asyncio.create_task(self._audio_uplink_loop(session, audio_queue), name="live-audio-up")
                 video_task = asyncio.create_task(self._video_uplink_loop(session), name="live-video-up")
@@ -270,16 +320,37 @@ class LiveSessionManager:
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning("Full-duplex Live loop interrupted (%s); reconnecting with handle...", exc)
-                cm = self._session_cm
-                self._session_cm = None
-                self._active_session = None
-                if cm is not None:
-                    try:
-                        await cm.__aexit__(None, None, None)  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.5)
+                consecutive_failures += 1
+                is_go_away = isinstance(exc, ConnectionResetError) and "GO_AWAY" in str(exc)
+                if is_go_away:
+                    consecutive_failures = 0
+                    delay_s = 0.05
+                else:
+                    delay_s = self._compute_backoff_s(consecutive_failures)
+                code = getattr(exc, "code", None)
+                age_s = await self._reset_session(None if is_go_away else exc)
+                logger.warning(
+                    "Full-duplex Live loop interrupted (code=%s, err=%s, age=%.1fs); reconnecting in %.2fs (resumed=%s)",
+                    code,
+                    exc,
+                    age_s,
+                    delay_s,
+                    bool(self._resume_handle),
+                )
+                trace_event(
+                    "live",
+                    "reconnect_scheduled",
+                    level="WARN",
+                    data={
+                        "code": code,
+                        "error": str(exc)[:200],
+                        "age_s": round(age_s, 2),
+                        "delay_s": delay_s,
+                        "attempt": consecutive_failures,
+                        "has_resume_handle": bool(self._resume_handle),
+                    },
+                )
+                await asyncio.sleep(delay_s)
 
     async def _receive_loop(self, session: object) -> None:
         while not self._stop_event.is_set():
@@ -469,16 +540,27 @@ class LiveSessionManager:
                             if round_had_text or not round_had_tool:
                                 break
                     except Exception as exc:
-                        await self.close()
+                        age_s = await self._reset_session(exc)
+                        trace_event(
+                            "live",
+                            "turn_error",
+                            level="WARN",
+                            data={"error": str(exc)[:200], "age_s": round(age_s, 2), "attempt": attempt + 1},
+                        )
                         if attempt < max_reconnects:
                             attempt += 1
-                            logger.warning("Gemini Live turn dropped (%s); reconnecting (%d/%d)...", exc, attempt, max_reconnects)
+                            delay_s = self._compute_backoff_s(attempt)
+                            logger.warning(
+                                "Gemini Live turn dropped (%s); reconnecting (%d/%d) in %.2fs...",
+                                exc, attempt, max_reconnects, delay_s,
+                            )
+                            await asyncio.sleep(delay_s)
                             continue
                         raise
 
                     if reconnect_requested and attempt < max_reconnects:
                         attempt += 1
-                        await self.close()
+                        await self._reset_session(None)
                         continue
                     break
             finally:

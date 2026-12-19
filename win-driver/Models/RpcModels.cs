@@ -129,3 +129,30 @@ public sealed class LaunchResult
     [JsonPropertyName("elapsed_ms")]
     public long ElapsedMs { get; set; }
 }
+
+public sealed class CloseResult
+{
+    [JsonPropertyName("status")]
+    public string Status { get; set; } = string.Empty; // "closed" | "prompt_blocked" | "blocked" | "not_found" | "error"
+
+    [JsonPropertyName("method")]
+    public string Method { get; set; } = string.Empty; // "wm_close" | "close_main_window" | "kill" | "none"
+
+    [JsonPropertyName("closed_count")]
+    public int ClosedCount { get; set; }
+
+    [JsonPropertyName("dialog_title")]
+    public string? DialogTitle { get; set; }
+
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+
+    [JsonPropertyName("error")]
+    public string? Error { get; set; }
+
+    [JsonPropertyName("remaining_windows")]
+    public List<WindowInfo> RemainingWindows { get; set; } = [];
+
+    [JsonPropertyName("elapsed_ms")]
+    public long ElapsedMs { get; set; }
+}

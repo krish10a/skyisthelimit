@@ -59,6 +59,41 @@ def build_function_declarations(mcp_bridge: Any | None = None) -> list[types.Fun
             ),
         ),
         types.FunctionDeclaration(
+            name="app_close",
+            description=(
+                "Reliably close a Windows desktop or UWP app (or the 'active' foreground window) using a "
+                "verified 3-stage pipeline (WM_CLOSE -> unsaved-changes dialog guard -> real UWP child PID close). "
+                "ALWAYS prefer this over Alt+F4 or clicking the X button."
+            ),
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "query": types.Schema(
+                        type=types.Type.STRING,
+                        description="App name/alias (e.g. 'WhatsApp', 'Notepad', 'Chrome') or 'active' for foreground window.",
+                    ),
+                    "force": types.Schema(
+                        type=types.Type.BOOLEAN,
+                        description="If true, force-close even if unsaved-changes dialog appears (triggers Tier 2 review). Default false.",
+                    ),
+                },
+                required=["query"],
+            ),
+        ),
+        types.FunctionDeclaration(
+            name="window_close",
+            description="Close a specific top-level window by hwnd (or foreground window if omitted).",
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "hwnd": types.Schema(type=types.Type.INTEGER, description="Target window handle."),
+                    "force": types.Schema(type=types.Type.BOOLEAN, description="Force close if true (default false)."),
+                },
+            ),
+        ),
+        types.FunctionDeclaration(
             name="browser_list_tabs",
             description="List all open tabs across the user's connected Chrome/Edge browser.",
             behavior=types.Behavior.NON_BLOCKING,
@@ -494,6 +529,17 @@ class ToolExecutor:
             hwnd = int(params["hwnd"]) if params.get("hwnd") is not None else None
             query = str(params["query"]) if params.get("query") else None
             return await self.windriver.focus_window(hwnd=hwnd, query=query)
+
+        if name == "app_close":
+            return await self.windriver.app_close(
+                str(params["query"]),
+                force=bool(params.get("force", False)),
+                close_all=bool(params.get("close_all", True)),
+            )
+
+        if name == "window_close":
+            hwnd = int(params["hwnd"]) if params.get("hwnd") is not None else None
+            return await self.windriver.window_close(hwnd=hwnd, force=bool(params.get("force", False)))
 
         if name == "browser_list_tabs":
             return await self.browser.list_tabs()

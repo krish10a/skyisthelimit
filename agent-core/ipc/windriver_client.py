@@ -151,6 +151,15 @@ class WinDriverClient:
     async def launch_or_focus(self, query: str) -> dict[str, Any]:
         return await self.call("app.launch_or_focus", {"query": query})
 
+    async def app_close(self, query: str, *, force: bool = False, close_all: bool = True) -> dict[str, Any]:
+        return await self.call("app.close", {"query": query, "force": force, "close_all": close_all})
+
+    async def window_close(self, hwnd: int | None = None, *, force: bool = False) -> dict[str, Any]:
+        params: dict[str, Any] = {"force": force}
+        if hwnd is not None:
+            params["hwnd"] = hwnd
+        return await self.call("window.close", params)
+
     async def list_windows(self) -> list[dict[str, Any]]:
         return await self.call("window.list")
 

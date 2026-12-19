@@ -108,6 +108,21 @@ class Guardrails:
                     summary=f"Refused {tool_name} on protected app: {query}",
                 )
 
+        if tool_name in ("app_close", "window_close"):
+            force = bool(args.get("force", False))
+            target = str(args.get("query") or args.get("hwnd") or "active window")
+            if force:
+                return GuardrailDecision(
+                    tier=ActionTier.TIER_2_CONFIRM,
+                    reason="FORCE_CLOSE_APP",
+                    summary=f"Force close '{target}' (unsaved changes may be lost)",
+                )
+            return GuardrailDecision(
+                tier=ActionTier.TIER_1_ALLOW,
+                reason="GRACEFUL_CLOSE_APP",
+                summary=f"{tool_name}({target})",
+            )
+
         # Tier 1: Pure read/navigation/app-focus/file-read/media actions.
         if tool_name in (
             "app_launch_or_focus",

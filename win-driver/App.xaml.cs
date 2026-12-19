@@ -77,6 +77,9 @@ public partial class App : System.Windows.Application
             _dxgiCapture.FrameReady += frame =>
                 _ = _wsServer.BroadcastEventAsync("screen.frame", frame);
 
+            DriverLogger.LogEmitted += (level, ev, payload) =>
+                _ = _wsServer.BroadcastEventAsync("driver.log", new { level, event_name = ev, payload });
+
             _inputHooks.UserInterrupted += reason =>
                 _ = _wsServer.BroadcastEventAsync("user.interrupt", new { reason });
             _inputHooks.UserAborted += source =>
@@ -100,6 +103,17 @@ public partial class App : System.Windows.Application
                         echo_gate = echoGate,
                     });
                 _pillWindow.QuitRequested += () => _ = InitiateUserQuitAsync();
+                _pillWindow.ReindexRequested += async () =>
+                {
+                    int count = await indexer.ReindexAsync().ConfigureAwait(false);
+                    _pillWindow.NotifyAppsReindexed(count);
+                };
+                _pillWindow.OpenLogsRequested += OpenLogsFolder;
+                _pillWindow.ButtonClicked += btnId =>
+                {
+                    DriverLogger.Info("ui.button_click", $"Clicked '{btnId}'", new { button = btnId });
+                    _ = _wsServer.BroadcastEventAsync("ui.button_click", new { button = btnId });
+                };
             }
 
             _wsServer.Start();
@@ -128,6 +142,7 @@ public partial class App : System.Windows.Application
             if (_wsServer is not null)
                 _ = _wsServer.BroadcastEventAsync("ui.voice_toggle", new { source = "tray" });
         });
+        menu.Items.Add("Open Debug Logs", null, (_, _) => OpenLogsFolder());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit WinSkydive", null, (_, _) => _ = InitiateUserQuitAsync());
 
@@ -139,6 +154,23 @@ public partial class App : System.Windows.Application
             Visible = true,
         };
         _trayIcon.DoubleClick += (_, _) => Dispatcher.Invoke(() => _pillWindow?.ToggleExpand());
+    }
+
+    private static void OpenLogsFolder()
+    {
+        try
+        {
+            System.IO.Directory.CreateDirectory(DriverLogger.LogsDirectory);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = DriverLogger.LogsDirectory,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            DriverLogger.Error("ui.open_logs_failed", ex.Message);
+        }
     }
 
     private async Task InitiateUserQuitAsync()

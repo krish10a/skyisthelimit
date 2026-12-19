@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -14,7 +17,7 @@ if str(_HERE) not in sys.path:
 from config import load_config
 from daemon import AgentHub
 from ipc.browser_server import BrowserBridgeServer
-from telemetry import LOG_FILE
+from telemetry import LOG_DIR, LOG_FILE, TRACE_FILE
 
 logging.basicConfig(
     level=logging.INFO,
@@ -103,12 +106,89 @@ async def run_cli() -> None:
         print("\nBye.")
 
 
+def _format_trace_line(raw: str) -> tuple[dict | None, str]:
+    try:
+        rec = json.loads(raw)
+        ts = str(rec.get("ts", ""))[11:19]
+        lvl = str(rec.get("level", "INFO"))
+        comp = str(rec.get("component", "?"))
+        tid = str(rec.get("trace_id", "sys"))
+        ev = str(rec.get("event", ""))
+        ems = rec.get("elapsed_ms")
+        ems_s = f" ({ems:.0f}ms)" if isinstance(ems, (int, float)) else ""
+        data = rec.get("data") or {}
+        data_s = f" {json.dumps(data, ensure_ascii=False)}" if data else ""
+        return rec, f"{ts} [{lvl:<5}] [{comp:<9}] ({tid}) {ev}{ems_s}{data_s}"
+    except Exception:
+        return None, raw.rstrip()
+
+
+def run_logs(args: argparse.Namespace) -> int:
+    if args.open:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            subprocess.Popen(["explorer.exe", str(LOG_DIR)])
+        print(f"Opened log folder: {LOG_DIR}")
+        return 0
+
+    target = TRACE_FILE if TRACE_FILE.exists() else LOG_FILE
+    if not target.exists():
+        print(f"No log file found yet at {TRACE_FILE} (or {LOG_FILE}).")
+        return 0
+
+    def _matches(rec: dict | None, raw: str) -> bool:
+        if rec is None:
+            return not args.errors and not args.component and not args.trace
+        if args.component and str(rec.get("component", "")).lower() != args.component.lower():
+            return False
+        if args.errors and str(rec.get("level", "")).upper() not in ("WARN", "ERROR"):
+            return False
+        if args.trace and str(rec.get("trace_id", "")) != args.trace:
+            return False
+        return True
+
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    matched: list[str] = []
+    for ln in lines:
+        rec, formatted = _format_trace_line(ln)
+        if _matches(rec, ln):
+            matched.append(formatted)
+    for out in matched[-args.tail :]:
+        print(out)
+
+    if args.follow:
+        print(f"--- Following {target} (Ctrl+C to stop) ---")
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            fh.seek(0, os.SEEK_END)
+            try:
+                while True:
+                    ln = fh.readline()
+                    if not ln:
+                        time.sleep(0.25)
+                        continue
+                    rec, formatted = _format_trace_line(ln)
+                    if _matches(rec, ln):
+                        print(formatted, flush=True)
+            except KeyboardInterrupt:
+                pass
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="WinSkydive CLI")
     parser.add_argument("--doctor", action="store_true", help="Print WinSkydive diagnostic health table")
+    parser.add_argument("--logs", action="store_true", help="Inspect unified WinSkydive debug trace logs")
+    parser.add_argument("--tail", type=int, default=50, help="Number of matching log lines to show (default 50)")
+    parser.add_argument("--component", type=str, default=None, help="Filter logs by component (e.g. windriver, live, ui, gear0)")
+    parser.add_argument("--errors", action="store_true", help="Show only WARN/ERROR lines")
+    parser.add_argument("--trace", type=str, default=None, help="Filter logs by trace_id")
+    parser.add_argument("--follow", action="store_true", help="Tail log file live")
+    parser.add_argument("--open", action="store_true", help="Open %%LOCALAPPDATA%%\\WinSkydive\\logs in Explorer")
     args = parser.parse_args()
     if args.doctor:
         return asyncio.run(run_doctor())
+    if args.logs or args.open:
+        return run_logs(args)
     asyncio.run(run_cli())
     return 0
 

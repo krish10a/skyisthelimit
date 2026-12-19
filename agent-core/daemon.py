@@ -25,7 +25,7 @@ from ipc.browser_server import BrowserBridgeServer
 from ipc.windriver_client import WinDriverClient
 from mcp_bridge.client import McpBridge
 from safety.guardrails import Guardrails
-from telemetry import SessionAuditLogger
+from telemetry import SessionAuditLogger, new_trace_id, trace_event
 from voice.audio_stream import AudioStreamManager
 from voice.vad_stt import LocalVoicePipeline, UtteranceResult
 
@@ -145,9 +145,19 @@ class AgentHub:
         elif event == "ui.review_decision":
             review_id = str(data.get("review_id") or "")
             approved = bool(data.get("approved"))
+            trace_event("ui", "review_decision", data={"review_id": review_id, "approved": approved})
             fut = self._review_futures.pop(review_id, None)
             if fut and not fut.done():
                 fut.set_result(approved)
+        elif event == "ui.button_click":
+            trace_event("ui", "button_click", data=data)
+        elif event == "driver.log":
+            trace_event(
+                "windriver",
+                str(data.get("event") or data.get("category") or "log"),
+                level=str(data.get("level") or "INFO"),
+                data={"msg": str(data.get("message") or data.get("msg") or "")[:600]},
+            )
         elif event == "ui.voice_toggle":
             asyncio.create_task(self.toggle_voice())
         elif event == "ui.settings_changed":
@@ -333,7 +343,9 @@ class AgentHub:
 
     async def handle_command(self, user_text: str) -> None:
         self.abort_event.clear()
+        trace_id = new_trace_id()
         t0 = time.perf_counter()
+        trace_event("agent", "command_received", trace_id=trace_id, data={"text": user_text[:240]})
 
         local = self.router.route(user_text)
         if local is not None:
@@ -343,7 +355,8 @@ class AgentHub:
             print(f"[Gear 0 Local | {local.tool} | {elapsed_ms:.0f} ms] ok={res.get('ok')}")
             if res.get("ok"):
                 print(f"  {res.get('result')}")
-                self.audit.log(gear="0", command=user_text, tools=[local.tool], elapsed_ms=elapsed_ms, status="ok")
+                self.audit.log(gear="0", command=user_text, tools=[local.tool], elapsed_ms=elapsed_ms, status="ok", trace_id=trace_id)
+                trace_event("gear0", "command_done", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"tool": local.tool, "ok": True})
                 await self._safe_ui_state("idle", None, None)
             else:
                 err_msg = str(res.get("error") or "Error")
@@ -356,7 +369,9 @@ class AgentHub:
                     status="blocked" if "BLOCKED_" in err_msg else "error",
                     error=err_msg,
                     redacted="BLOCKED_PRIVACY" in err_msg,
+                    trace_id=trace_id,
                 )
+                trace_event("gear0", "command_error", level="WARN", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"tool": local.tool, "error": err_msg})
                 await self._safe_ui_state("error", err_msg, "Gear 0")
             return
 
@@ -372,12 +387,14 @@ class AgentHub:
             await self.live.run_turn(user_text)
             elapsed_ms = (time.perf_counter() - t0) * 1000
             print(f"\n[Gear 1 Done | {elapsed_ms:.0f} ms]")
-            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="ok")
+            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="ok", trace_id=trace_id)
+            trace_event("gear1", "command_done", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"ok": True})
             await self._safe_ui_state("idle", None, None)
         except Exception as exc:
             logger.exception("Command execution failed")
             elapsed_ms = (time.perf_counter() - t0) * 1000
-            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="error", error=str(exc))
+            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="error", error=str(exc), trace_id=trace_id)
+            trace_event("gear1", "command_error", level="ERROR", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"error": str(exc)[:300]})
             print(f"\n[Gear 1 Error] {exc}")
             await self._safe_ui_state("error", str(exc)[:60], "Gear 1")
 

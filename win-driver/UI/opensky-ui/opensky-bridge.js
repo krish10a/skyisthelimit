@@ -234,9 +234,97 @@
     }
   };
 
+  // Wire real WinSkydive action bar inside Opensky's #settings sheet and hide dead Electron-only rows.
+  function enhanceSettingsPanel() {
+    const settings = document.getElementById("settings");
+    if (!settings) return;
+    if (settings.hidden || settings.querySelector("#ws-actions-panel")) return;
+
+    // Hide dead Electron-only controls (updates, external links, macOS permissions, API key inputs)
+    for (const el of settings.querySelectorAll("a[href], button")) {
+      const txt = (el.textContent || "").toLowerCase();
+      if (/(check for updates|sign in|api key|openai|anthropic|openrouter|setup|mac|accessibility|github|discord|website)/.test(txt)) {
+        const row = el.closest(".ln") || el;
+        row.style.display = "none";
+      }
+    }
+
+    const panel = document.createElement("div");
+    panel.id = "ws-actions-panel";
+    panel.style.cssText = "border-top:1px solid var(--color-line);margin-top:10px;padding-top:10px;display:flex;flex-direction:column;gap:8px;";
+
+    const mkBtn = (id, label, cls, onClick) => {
+      const b = document.createElement("button");
+      b.id = id;
+      b.type = "button";
+      b.className = cls;
+      b.textContent = label;
+      b.onclick = () => {
+        post("ui.button_click", { button: id });
+        onClick(b);
+      };
+      return b;
+    };
+
+    const row1 = document.createElement("div");
+    row1.className = "two";
+    const reindexBtn = mkBtn("ws-reindex", "Reindex Apps", "btn sec sm", () => post("ui.reindex_apps", {}));
+    const logsBtn = mkBtn("ws-open-logs", "Open Debug Logs", "btn sec sm", () => post("ui.open_logs", {}));
+    row1.appendChild(reindexBtn);
+    row1.appendChild(logsBtn);
+
+    const row2 = document.createElement("div");
+    row2.className = "two";
+    const retBtn = mkBtn(
+      "ws-reticles",
+      `Reticles: ${currentSettings.show_reticles ? "ON" : "OFF"}`,
+      "btn sec sm",
+      (b) => {
+        currentSettings.show_reticles = !currentSettings.show_reticles;
+        b.textContent = `Reticles: ${currentSettings.show_reticles ? "ON" : "OFF"}`;
+        post("ui.settings_changed", { show_reticles: currentSettings.show_reticles });
+      }
+    );
+    const echoBtn = mkBtn(
+      "ws-echo-gate",
+      `Echo Gate: ${currentSettings.echo_gate ? "ON" : "OFF"}`,
+      "btn sec sm",
+      (b) => {
+        currentSettings.echo_gate = !currentSettings.echo_gate;
+        b.textContent = `Echo Gate: ${currentSettings.echo_gate ? "ON" : "OFF"}`;
+        post("ui.settings_changed", { echo_gate: currentSettings.echo_gate });
+      }
+    );
+    row2.appendChild(retBtn);
+    row2.appendChild(echoBtn);
+
+    const quitBtn = mkBtn("ws-quit", "Quit WinSkydive", "btn sec sm", () => post("ui.quit", {}));
+    quitBtn.style.color = "var(--color-stop)";
+
+    panel.appendChild(row1);
+    panel.appendChild(row2);
+    panel.appendChild(quitBtn);
+    settings.appendChild(panel);
+  }
+
   // Apply Windows corner radius class matching Opensky's `.win` override
   document.addEventListener("DOMContentLoaded", () => {
     document.documentElement.classList.add("win");
+    // Track clicks on core Opensky pill buttons for unified debug telemetry
+    for (const id of ["go", "stop", "gear", "carry"]) {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.addEventListener("click", () => post("ui.button_click", { button: `pill-${id}` }), true);
+      }
+    }
+    const settingsEl = document.getElementById("settings");
+    if (settingsEl && window.MutationObserver) {
+      new MutationObserver(() => enhanceSettingsPanel()).observe(settingsEl, {
+        attributes: true,
+        childList: true,
+        attributeFilter: ["hidden"],
+      });
+    }
     // Native Win32 dragging on the Opensky icon handle
     const handle = document.querySelector("#command img");
     if (handle) {

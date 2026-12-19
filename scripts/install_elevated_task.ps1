@@ -11,10 +11,10 @@ $ErrorActionPreference = "Stop"
 
 $TaskName = "WinSkydive_WinDriver_Elevated"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$WinDriverExe = Join-Path $RepoRoot "win-driver\bin\Debug\net9.0-windows10.0.19041.0\WinDriver.exe"
+$WinDriverExe = Join-Path $RepoRoot "win-driver\bin\Release\net9.0-windows10.0.19041.0\WinDriver.exe"
 
 if (-not (Test-Path $WinDriverExe)) {
-    throw "WinDriver.exe not found at $WinDriverExe. Build win-driver first: dotnet build win-driver/WinDriver.csproj -c Debug"
+    throw "WinDriver.exe not found at $WinDriverExe. Build win-driver first: dotnet build win-driver/WinDriver.csproj -c Release"
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(

@@ -204,6 +204,8 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
 
 async function handleRpc(req) {
   const { id, method, params = {} } = req;
+  const t0 = performance.now();
+  let meta = {};
   try {
     let result;
     switch (method) {
@@ -338,9 +340,26 @@ async function handleRpc(req) {
         return { id, ok: false, result: null, error: `UNKNOWN_METHOD: ${method}` };
     }
 
-    return { id, ok: true, result, error: null };
+    const elapsed_ms = Math.round((performance.now() - t0) * 10) / 10;
+    if (result && typeof result === "object" && !Array.isArray(result)) {
+      if (result.tab_id !== undefined) meta.tab_id = result.tab_id;
+      if (result.url) {
+        try { meta.url_host = new URL(result.url).hostname; } catch {}
+      }
+      if (params.ref !== undefined) meta.matched_ref = params.ref;
+    }
+    return { id, ok: true, result, error: null, elapsed_ms, meta };
   } catch (err) {
-    return { id, ok: false, result: null, error: String(err?.message || err) };
+    const elapsed_ms = Math.round((performance.now() - t0) * 10) / 10;
+    return {
+      id,
+      ok: false,
+      result: null,
+      error: String(err?.message || err),
+      error_stack: String(err?.stack || "").slice(0, 800),
+      elapsed_ms,
+      meta,
+    };
   }
 }
 

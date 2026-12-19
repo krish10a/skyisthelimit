@@ -46,6 +46,9 @@ public partial class PillWindow : Window
     public event Action<string>? VoiceToggleRequested;
     public event Action<string?, bool?, bool?>? SettingsChanged;
     public event Action? QuitRequested;
+    public event Action? ReindexRequested;
+    public event Action? OpenLogsRequested;
+    public event Action<string>? ButtonClicked;
 
     public PillWindow()
     {
@@ -238,6 +241,21 @@ public partial class PillWindow : Window
                     QuitRequested?.Invoke();
                     break;
 
+                case "ui.reindex_apps":
+                    ReindexRequested?.Invoke();
+                    break;
+
+                case "ui.open_logs":
+                    OpenLogsRequested?.Invoke();
+                    break;
+
+                case "ui.button_click":
+                {
+                    string btn = payload.TryGetProperty("button", out var be) ? be.GetString() ?? "" : "";
+                    if (!string.IsNullOrEmpty(btn)) ButtonClicked?.Invoke(btn);
+                    break;
+                }
+
                 case "ui.js_error":
                 {
                     JsErrorCount++;
@@ -381,6 +399,11 @@ public partial class PillWindow : Window
                 new { act = "allow", text = "Allow once", primary = true },
             },
         });
+    }
+
+    public void NotifyAppsReindexed(int count)
+    {
+        PushToUi("ui", "apps_reindexed", new { count });
     }
 
     public void HideReview(string? reviewId = null)
