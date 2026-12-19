@@ -323,7 +323,7 @@ public partial class PillWindow : Window
         else if (normalized == "idle" || normalized == "collapsed")
         {
             PushToUi("ui", "busy", false);
-            PushToUi("ui", "end", null);
+            PushToUi("ui", "end", new { kind = "done", text = statusText ?? "" });
         }
         else if (normalized == "error")
         {

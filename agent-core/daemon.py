@@ -305,7 +305,7 @@ class AgentHub:
                     return await asyncio.wait_for(fut, timeout=120.0)
             except Exception as exc:
                 self._review_futures.pop(review_id, None)
-                logger.warning("WPF review sheet failed (%s); falling back.", exc)
+                logger.warning("WPF review sheet failed (%s: %s); falling back.", type(exc).__name__, exc)
 
         if self.cli_confirm_fallback:
             loop = asyncio.get_running_loop()

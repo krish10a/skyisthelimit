@@ -22,6 +22,11 @@
     voice_ready: true,
     live_active: false,
     hotkey: "Ctrl+Space",
+    permissions: {
+      input: "ready",
+      screen: "ready",
+      mic: "ready",
+    },
   };
 
   // Forward JS errors to C# webview2_errors.log so UI issues are never silent.
@@ -115,8 +120,8 @@
           resolve({ ok: true, connected: true });
           return;
         }
-        if (name === "permissions") {
-          resolve({ mic: "granted", screen: "granted", accessibility: "granted" });
+        if (name === "permissions" || name === "testAccess") {
+          resolve({ input: "ready", screen: "ready", mic: "ready" });
           return;
         }
         const id = invokeSeq++;

@@ -30,7 +30,27 @@ public sealed class ShellLauncher
         if (string.IsNullOrWhiteSpace(query))
             throw new ArgumentException("Query cannot be empty.", nameof(query));
 
-        var app = _indexer.FindBestMatch(query);
+        var trimmed = query.Trim().Trim('"');
+
+        // 0. Handle direct file paths, folder paths, or URLs (e.g., C:\Users\...\file.xlsx)
+        if (File.Exists(trimmed) || Directory.Exists(trimmed) ||
+            trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            OpenPathOrUrl(trimmed);
+            sw.Stop();
+            return new LaunchResult
+            {
+                Status = "launched",
+                Hwnd = 0,
+                Title = Path.GetFileName(trimmed),
+                Process = string.Empty,
+                AppId = trimmed,
+                ElapsedMs = sw.ElapsedMilliseconds,
+            };
+        }
+
+        var app = _indexer.FindBestMatch(trimmed);
 
         // 1. Focus an already-open non-cloaked window instead of spawning duplicates.
         var existing = _windows.FindMatchingWindow(app?.Name ?? query)
@@ -91,6 +111,19 @@ public sealed class ShellLauncher
             AppId = app.AppId,
             ElapsedMs = sw.ElapsedMilliseconds,
         };
+    }
+
+    private static void OpenPathOrUrl(string target)
+    {
+        if (IsElevated() && TryShellExecuteViaDesktop(target, ""))
+            return;
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = target,
+            UseShellExecute = true,
+        };
+        Process.Start(psi);
     }
 
     private static void LaunchApp(AppEntry app)
