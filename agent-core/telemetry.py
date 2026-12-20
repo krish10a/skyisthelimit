@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import re
@@ -7,7 +9,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "WinSkydive" / "logs"
 LOG_FILE = LOG_DIR / "sessions.jsonl"
@@ -23,9 +25,21 @@ _SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 
+current_trace_id: contextvars.ContextVar[str] = contextvars.ContextVar("winskydive_trace_id", default="sys")
+
 
 def new_trace_id() -> str:
     return f"tr_{uuid.uuid4().hex[:8]}"
+
+
+@contextlib.contextmanager
+def trace_scope(trace_id: str | None = None) -> Iterator[str]:
+    tid = trace_id or new_trace_id()
+    tok = current_trace_id.set(tid)
+    try:
+        yield tid
+    finally:
+        current_trace_id.reset(tok)
 
 
 def _scrub_string(value: str) -> str:
@@ -89,7 +103,7 @@ class TraceLogger:
     ) -> None:
         record: dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "trace_id": trace_id or "sys",
+            "trace_id": trace_id or current_trace_id.get(),
             "component": component,
             "level": level.upper(),
             "event": event,

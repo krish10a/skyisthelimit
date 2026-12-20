@@ -211,6 +211,7 @@ public sealed class WsServer : IDisposable
             return RpcResponse.Fail(string.Empty, $"INVALID_JSON: {ex.Message}");
         }
 
+        DriverLogger.CurrentTraceId.Value = string.IsNullOrWhiteSpace(req.TraceId) ? "sys" : req.TraceId;
         var sw = Stopwatch.StartNew();
         try
         {

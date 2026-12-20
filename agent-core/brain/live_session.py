@@ -25,8 +25,67 @@ PREROLL_CHUNKS = 16     # 16 * 20 ms = 320 ms rolling pre-roll
 _RECONNECT_BACKOFFS = (0.5, 1.0, 2.0, 5.0)
 _MAX_BACKOFF_S = 15.0
 
+_QUOTA_PATTERNS = (
+    "1011",
+    "exceeded your current quota",
+    "quota",
+    "billing",
+    "resource_exhausted",
+    "429",
+)
+
+_SILENT_INSPECTION_TOOLS = frozenset({
+    "uia_snapshot",
+    "browser_dom_snapshot",
+    "browser_wait_ready",
+    "ocr_scan",
+    "ocr_find_text",
+    "window_list",
+    "window_get_foreground",
+    "fs_list",
+    "fs_find",
+})
+
+
+def is_quota_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code == 1011:
+        return True
+    msg = str(exc).lower()
+    return any(p in msg for p in _QUOTA_PATTERNS)
+
+
+def is_clean_close_1000(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code == 1000:
+        return True
+    msg = str(exc).lower()
+    return "1000 none" in msg or "connectionclosedok" in type(exc).__name__.lower()
+
+
+def is_inactivity_1008(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    msg = str(exc).lower()
+    return code == 1008 or ("1008" in msg and "inactivity" in msg)
+
+
+def choose_tool_scheduling(tool_name: str, result: dict) -> str:
+    if not result.get("ok"):
+        return "INTERRUPT"
+    inner = result.get("result")
+    if isinstance(inner, dict) and inner.get("verified_effect") is False:
+        return "INTERRUPT"
+    if tool_name in _SILENT_INSPECTION_TOOLS:
+        return "SILENT"
+    return "WHEN_IDLE"
+
+
 SYSTEM_INSTRUCTION = """You are WinSkydive, a fast, autonomous Windows 11 desktop copilot.
 - Chain tools autonomously without asking the user to click intermediate icons or confirm simple navigation.
+- STRICT TRUTH RULE: NEVER claim an action succeeded unless the tool response confirms verified_effect=true (or status="closed"/"launched"/"focused"). If verified_effect=false or status="no_effect", immediately acknowledge it didn't take effect and escalate to the next rung (uia_act -> ocr_find_text + input_click_phys -> vision_click -> delegate_complex_task).
+- MULTI-STEP ORDERING RULE: For compound UI goals (e.g., "open WhatsApp and open the first chat"), ALWAYS complete Step 1 (app_launch_or_focus) and confirm it is foreground BEFORE calling uia_snapshot or vision_click for Step 2.
+- USER-CORRECTION RETRY RULE: If the user says "you didn't do that", "try again", "wrong one", or "it didn't work", NEVER claim it was already done—immediately inspect the fresh screen/UIA and retry using a DIFFERENT rung than the one that failed.
+- FOLDER/FILE RULE: Use fs_find / fs_list for folders or files (e.g., "Sem 5 study")—never blindly pass a folder name to app_launch_or_focus.
 - For browser goals like "open Gemini in a new tab and ask it X":
   1. Call browser_open_tab(url="https://gemini.google.com/app", wait_for_load=true)
   2. Call browser_wait_ready(tab_id=...)
@@ -171,6 +230,10 @@ class LiveSessionManager:
         on_tool: Callable[[str, dict, float], None] | None = None,
         on_audio: Callable[[bytes], None] | None = None,
         on_interrupted: Callable[[], None] | None = None,
+        on_quota_exhausted: Callable[[str], None] | None = None,
+        on_idle_disconnect: Callable[[], None] | None = None,
+        on_speech_onset: Callable[[], None] | None = None,
+        on_activity: Callable[[], None] | None = None,
     ) -> None:
         self.config = config
         self.tool_executor = tool_executor
@@ -179,6 +242,10 @@ class LiveSessionManager:
         self.on_tool = on_tool or (lambda name, res, ms: None)
         self.on_audio = on_audio
         self.on_interrupted = on_interrupted
+        self.on_quota_exhausted = on_quota_exhausted
+        self.on_idle_disconnect = on_idle_disconnect
+        self.on_speech_onset = on_speech_onset
+        self.on_activity = on_activity
 
         self._client: genai.Client | None = None
         self._session_cm: object | None = None
@@ -186,6 +253,18 @@ class LiveSessionManager:
         self._resume_handle: str | None = None
         self._connected_at: float = 0.0
         self._turn_lock = asyncio.Lock()
+
+        # Quota circuit breaker state
+        self.quota_paused: bool = False
+        self.quota_paused_at: float = 0.0
+        self.quota_cooldown_s: float = 300.0
+        self.last_quota_error: str = ""
+
+        # Turn metrics for trace waterfall
+        self._turn_start_ts: float = 0.0
+        self._speech_start_ts: float = 0.0
+        self._turn_tools: list[str] = []
+        self._turn_verified: list[bool | None] = []
 
         # Full-duplex state
         self._stop_event = asyncio.Event()
@@ -291,9 +370,17 @@ class LiveSessionManager:
             except Exception:
                 pass
 
+    def clear_quota_pause(self) -> None:
+        self.quota_paused = False
+        self.quota_paused_at = 0.0
+        self.last_quota_error = ""
+
     def start_full_duplex(self, audio_queue: asyncio.Queue[bytes]) -> None:
         if self._duplex_task and not self._duplex_task.done():
             return
+        if self.quota_paused and (time.monotonic() - self.quota_paused_at) < self.quota_cooldown_s:
+            return
+        self.quota_paused = False
         self._stop_event.clear()
         self._duplex_task = asyncio.create_task(self._duplex_supervisor(audio_queue), name="gemini-live-duplex")
 
@@ -317,9 +404,43 @@ class LiveSessionManager:
                     exc = d.exception()
                     if exc:
                         raise exc
+                # Clean exit (e.g. 1000 normal close) — stop loop cleanly.
+                break
             except asyncio.CancelledError:
                 break
             except Exception as exc:
+                # 1. Fatal quota / billing error (1011 / 429 / RESOURCE_EXHAUSTED): STOP immediately!
+                if is_quota_error(exc):
+                    self.quota_paused = True
+                    self.quota_paused_at = time.monotonic()
+                    self.last_quota_error = str(exc)[:200]
+                    await self._reset_session(exc)
+                    logger.error("Gemini Live quota exhausted (stopping reconnect loop): %s", self.last_quota_error)
+                    trace_event(
+                        "live",
+                        "quota_exhausted",
+                        level="ERROR",
+                        data={"code": getattr(exc, "code", None), "error": self.last_quota_error},
+                    )
+                    if self.on_quota_exhausted:
+                        self.on_quota_exhausted(self.last_quota_error)
+                    break
+
+                # 2. Normal WebSocket close 1000: exit quietly without unawaited task warnings.
+                if is_clean_close_1000(exc):
+                    await self._reset_session(None)
+                    trace_event("live", "closed_clean_1000", level="INFO", data={"has_resume_handle": bool(self._resume_handle)})
+                    break
+
+                # 3. Idle 1008 inactivity close: drop cleanly into Wake-Word Standby instead of looping!
+                if is_inactivity_1008(exc):
+                    await self._reset_session(exc)
+                    logger.info("Gemini Live idle 1008 close; dropping to wake standby.")
+                    trace_event("live", "idle_1008_standby", level="INFO", data={"error": str(exc)[:180]})
+                    if self.on_idle_disconnect:
+                        self.on_idle_disconnect()
+                    break
+
                 consecutive_failures += 1
                 is_go_away = isinstance(exc, ConnectionResetError) and "GO_AWAY" in str(exc)
                 if is_go_away:
@@ -353,12 +474,17 @@ class LiveSessionManager:
                 await asyncio.sleep(delay_s)
 
     async def _receive_loop(self, session: object) -> None:
-        while not self._stop_event.is_set():
-            async for response in session.receive():  # type: ignore[attr-defined]
-                self._process_response(session, response)
-                if getattr(response, "go_away", None) is not None:
-                    logger.warning("Gemini Live GoAway received; triggering clean resumption reconnect.")
-                    raise ConnectionResetError("GO_AWAY")
+        try:
+            while not self._stop_event.is_set():
+                async for response in session.receive():  # type: ignore[attr-defined]
+                    self._process_response(session, response)
+                    if getattr(response, "go_away", None) is not None:
+                        logger.warning("Gemini Live GoAway received; triggering clean resumption reconnect.")
+                        raise ConnectionResetError("GO_AWAY")
+        except Exception as exc:
+            if is_clean_close_1000(exc):
+                return
+            raise
 
     def _process_response(self, session: object, response: object) -> tuple[bool, bool]:
         had_tool = False
@@ -407,11 +533,36 @@ class LiveSessionManager:
             if parts and self._last_eos_ts > 0.0 and self.last_post_eos_ttfa_ms is None:
                 self.last_post_eos_ttfa_ms = (time.perf_counter() - self._last_eos_ts) * 1000.0
                 logger.info("Gemini Live post_eos_ttfa_ms=%.0f", self.last_post_eos_ttfa_ms)
+            if getattr(server_content, "turn_complete", False):
+                if self._turn_start_ts > 0.0:
+                    total_turn_ms = (time.perf_counter() - self._turn_start_ts) * 1000.0
+                    speech_ms = ((self._last_eos_ts - self._speech_start_ts) * 1000.0) if (self._speech_start_ts > 0 and self._last_eos_ts >= self._speech_start_ts) else 0.0
+                    trace_event(
+                        "live",
+                        "turn_complete",
+                        elapsed_ms=total_turn_ms,
+                        data={
+                            "speech_ms": round(speech_ms, 1),
+                            "post_eos_ttfa_ms": round(self.last_post_eos_ttfa_ms, 1) if self.last_post_eos_ttfa_ms is not None else None,
+                            "tools_called": list(self._turn_tools),
+                            "verified_effects": list(self._turn_verified),
+                            "total_turn_ms": round(total_turn_ms, 1),
+                        },
+                    )
+                    self._turn_start_ts = 0.0
+                    self._speech_start_ts = 0.0
+                    self._turn_tools.clear()
+                    self._turn_verified.clear()
+                if self.on_activity:
+                    self.on_activity()
+
             if self.on_audio:
                 for part in parts:
                     inline = getattr(part, "inline_data", None)
                     data = getattr(inline, "data", None) if inline else None
                     if data:
+                        if self.on_activity:
+                            self.on_activity()
                         self.on_audio(bytes(data))
 
             out_tx = getattr(server_content, "output_transcription", None)
@@ -427,7 +578,20 @@ class LiveSessionManager:
                 pcm = await asyncio.wait_for(audio_queue.get(), timeout=0.5)
             except asyncio.TimeoutError:
                 continue
+            was_in_speech = self._vad_gate.in_speech
             chunks, emit_end = self._vad_gate.process(pcm)
+            if not was_in_speech and self._vad_gate.in_speech:
+                now = time.perf_counter()
+                self._speech_start_ts = now
+                self._turn_start_ts = now
+                self._turn_tools.clear()
+                self._turn_verified.clear()
+                if self.on_activity:
+                    self.on_activity()
+                if self.on_speech_onset:
+                    self.on_speech_onset()
+            elif chunks and self.on_activity:
+                self.on_activity()
             for c in chunks:
                 await session.send_realtime_input(  # type: ignore[attr-defined]
                     audio=types.Blob(data=c, mime_type="audio/pcm;rate=16000")
@@ -570,10 +734,28 @@ class LiveSessionManager:
 
     async def _execute_and_reply(self, session: object, fc: types.FunctionCall) -> None:
         t0 = time.perf_counter()
+        if self.on_activity:
+            self.on_activity()
+        tool_name = fc.name or ""
         args = dict(fc.args) if fc.args else {}
-        result = await self.tool_executor.execute(fc.name or "", args)
+        result = await self.tool_executor.execute(tool_name, args)
         elapsed_ms = (time.perf_counter() - t0) * 1000
-        self.on_tool(fc.name or "", result, elapsed_ms)
+        self.on_tool(tool_name, result, elapsed_ms)
+
+        self._turn_tools.append(tool_name)
+        inner = result.get("result")
+        ve = inner.get("verified_effect") if isinstance(inner, dict) else None
+        self._turn_verified.append(ve)
+
+        scheduling = choose_tool_scheduling(tool_name, result)
+        trace_event(
+            "live",
+            "tool_reply",
+            elapsed_ms=elapsed_ms,
+            data={"tool": tool_name, "ok": result.get("ok"), "verified_effect": ve, "scheduling": scheduling},
+        )
+        if self.on_activity:
+            self.on_activity()
 
         await session.send_tool_response(  # type: ignore[attr-defined]
             function_responses=[
@@ -581,7 +763,7 @@ class LiveSessionManager:
                     id=fc.id,
                     name=fc.name,
                     response=result,
-                    scheduling="WHEN_IDLE",
+                    scheduling=scheduling,
                 )
             ]
         )

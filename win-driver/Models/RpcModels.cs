@@ -13,6 +13,9 @@ public sealed class RpcRequest
 
     [JsonPropertyName("params")]
     public JsonElement? Params { get; set; }
+
+    [JsonPropertyName("trace_id")]
+    public string? TraceId { get; set; }
 }
 
 public sealed class RpcResponse

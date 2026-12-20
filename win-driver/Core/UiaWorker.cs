@@ -191,6 +191,11 @@ public sealed class UiaWorker : IDisposable
         {
             root = _uia.ElementFromHandleBuildCache(new IntPtr(targetHwnd), _childrenCacheReq);
         }
+        catch (COMException cex)
+        {
+            DriverLogger.Warn("uia.window_unavailable", $"hwnd={targetHwnd} hresult=0x{cex.HResult:X8}");
+            throw new InvalidOperationException("WINDOW_UNAVAILABLE_OR_CLOSING");
+        }
         catch (Exception ex)
         {
             throw new InvalidOperationException($"ElementFromHandle failed for hwnd={targetHwnd}: {ex.Message}");

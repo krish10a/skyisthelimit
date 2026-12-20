@@ -203,7 +203,7 @@ function waitForTabComplete(tabId, timeoutMs = 15000) {
 }
 
 async function handleRpc(req) {
-  const { id, method, params = {} } = req;
+  const { id, method, params = {}, trace_id = "sys" } = req;
   const t0 = performance.now();
   let meta = {};
   try {
@@ -348,9 +348,9 @@ async function handleRpc(req) {
       }
       if (params.ref !== undefined) meta.matched_ref = params.ref;
     }
-    return { id, ok: true, result, error: null, elapsed_ms, meta };
+    return { id, ok: true, result, error: null, elapsed_ms, meta, trace_id };
   } catch (err) {
-    const elapsed_ms = Math.round((performance.now() - t0) * 10) / 10;
+    const elapsed_ms = Math.round((performance.now() - t0) * 1000 / 1000 * 10) / 10;
     return {
       id,
       ok: false,
@@ -359,6 +359,7 @@ async function handleRpc(req) {
       error_stack: String(err?.stack || "").slice(0, 800),
       elapsed_ms,
       meta,
+      trace_id,
     };
   }
 }

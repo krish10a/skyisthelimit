@@ -10,6 +10,8 @@ from typing import Any, Callable
 import websockets
 from websockets.asyncio.client import ClientConnection
 
+from telemetry import current_trace_id
+
 logger = logging.getLogger(__name__)
 
 
@@ -99,7 +101,8 @@ class WinDriverClient:
         assert self._ws is not None
 
         req_id = f"wd_{uuid.uuid4().hex[:10]}"
-        payload = {"id": req_id, "method": method, "params": params or {}}
+        trace_id = current_trace_id.get()
+        payload = {"id": req_id, "method": method, "params": params or {}, "trace_id": trace_id}
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
 

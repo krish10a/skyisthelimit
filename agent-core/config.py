@@ -49,6 +49,19 @@ class Config:
     always_live_on_boot: bool = field(
         default_factory=lambda: os.getenv("ALWAYS_LIVE_ON_BOOT", "true").strip().lower() not in ("0", "false", "no")
     )
+    idle_sleep_seconds: float = field(
+        default_factory=lambda: max(3.0, min(60.0, float(os.getenv("IDLE_SLEEP_SECONDS", "8"))))
+    )
+    wake_word_enabled: bool = field(
+        default_factory=lambda: os.getenv("WAKE_WORD_ENABLED", "true").strip().lower() not in ("0", "false", "no")
+    )
+    wake_phrases: tuple[str, ...] = field(
+        default_factory=lambda: tuple(
+            p.strip().lower()
+            for p in os.getenv("WAKE_PHRASES", "hey sky,hey skydive,hey skye,hi sky,ok sky").split(",")
+            if p.strip()
+        )
+    )
     vad_eos_ms: int = field(
         default_factory=lambda: int(os.getenv("VAD_EOS_MS", "520"))
     )

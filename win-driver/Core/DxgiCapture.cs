@@ -8,17 +8,42 @@ using SharpGen.Runtime;
 using Vortice.Direct3D;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
+using Windows.Graphics.Capture;
+using Windows.Graphics.DirectX;
+using Windows.Graphics.DirectX.Direct3D11;
+using WinRT;
 using WinSkydive.WinDriver.Models;
 
 namespace WinSkydive.WinDriver.Core;
 
 /// <summary>
-/// Optimus-safe DXGI Desktop Duplication dirty-rect change detector with GDI BitBlt fallback.
-/// Enumerates ALL IDXGIAdapter1 + IDXGIOutput pairs so hybrid laptops (Intel/AMD iGPU + RTX 2050)
-/// attach D3D11 to the adapter physically driving the display.
+/// Optimus-safe 3-tier screen capture & dirty-rect change detector:
+///   Tier 1: DXGI Desktop Duplication (D3D11 device bound strictly to the owning iGPU/dGPU adapter)
+///   Tier 2: Windows Graphics Capture (WinRT WGC, zero yellow border on Win11)
+///   Tier 3: Quiet GDI BitBlt fallback
 /// </summary>
 public sealed class DxgiCapture : IDisposable
 {
+    [ComImport]
+    [Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IGraphicsCaptureItemInterop
+    {
+        IntPtr CreateForWindow([In] IntPtr window, [In] ref Guid iid);
+        IntPtr CreateForMonitor([In] IntPtr monitor, [In] ref Guid iid);
+    }
+
+    [DllImport("d3d11.dll", EntryPoint = "CreateDirect3D11DeviceFromDXGIDevice", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    private const uint MONITOR_DEFAULTTOPRIMARY = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct WIN32_RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
@@ -37,6 +62,9 @@ public sealed class DxgiCapture : IDisposable
     private ID3D11Device? _device;
     private IDXGIOutputDuplication? _duplication;
     private bool _dxgiUnavailable;
+    private bool _wgcAvailable;
+    private bool _wgcChecked;
+    private bool _backendLogged;
     private string _activeBackend = "uninitialized";
     private int _desktopWidth;
     private int _desktopHeight;
@@ -61,6 +89,54 @@ public sealed class DxgiCapture : IDisposable
         _windows = windows;
     }
 
+    private void LogBackendOnce(string backend, string detail)
+    {
+        if (_backendLogged) return;
+        _backendLogged = true;
+        _activeBackend = backend;
+        DriverLogger.Info("capture.backend", $"Selected screen capture backend={backend} ({detail})");
+    }
+
+    private bool TryProbeWgc()
+    {
+        if (_wgcChecked) return _wgcAvailable;
+        _wgcChecked = true;
+        try
+        {
+            if (!GraphicsCaptureSession.IsSupported())
+            {
+                _wgcAvailable = false;
+                return false;
+            }
+            var hMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if (hMon == IntPtr.Zero) return false;
+
+            var interop = GraphicsCaptureItem.As<IGraphicsCaptureItemInterop>();
+            var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760"); // IGraphicsCaptureItem
+            IntPtr itemPtr = interop.CreateForMonitor(hMon, ref iid);
+            if (itemPtr == IntPtr.Zero) return false;
+            try
+            {
+                var item = MarshalInterface<GraphicsCaptureItem>.FromAbi(itemPtr);
+                _wgcAvailable = item.Size.Width > 0 && item.Size.Height > 0;
+                if (_wgcAvailable)
+                {
+                    _desktopWidth = item.Size.Width;
+                    _desktopHeight = item.Size.Height;
+                }
+            }
+            finally
+            {
+                Marshal.Release(itemPtr);
+            }
+        }
+        catch
+        {
+            _wgcAvailable = false;
+        }
+        return _wgcAvailable;
+    }
+
     private bool EnsureDxgiInitialized()
     {
         if (_dxgiUnavailable) return false;
@@ -75,20 +151,21 @@ public sealed class DxgiCapture : IDisposable
                 using (adapter)
                 {
                     var adesc = adapter.Description1;
+                    if ((adesc.Flags & AdapterFlags.Software) != 0) continue;
+
                     for (uint oIdx = 0; adapter.EnumOutputs(oIdx, out IDXGIOutput output).Success; oIdx++)
                     {
                         using (output)
                         {
                             var odesc = output.Description;
+                            if (!odesc.AttachedToDesktop) continue;
                             var bounds = odesc.DesktopCoordinates;
                             int w = bounds.Right - bounds.Left;
                             int h = bounds.Bottom - bounds.Top;
                             if (w <= 0 || h <= 0) continue;
 
-                            // Prefer the output covering the primary origin (0,0), or first attached output.
-                            bool coversOrigin = bounds.Left <= 0 && bounds.Top <= 0 && bounds.Right > 0 && bounds.Bottom > 0;
-                            if (!coversOrigin && aIdx == 0 && oIdx == 0 && !odesc.AttachedToDesktop)
-                                continue;
+                            bool coversPrimary = bounds.Left <= 0 && bounds.Top <= 0 && bounds.Right > 0 && bounds.Bottom > 0;
+                            if (!coversPrimary) continue;
 
                             try
                             {
@@ -96,7 +173,7 @@ public sealed class DxgiCapture : IDisposable
                                 var hr = D3D11.D3D11CreateDevice(
                                     adapter,
                                     DriverType.Unknown,
-                                    DeviceCreationFlags.None,
+                                    DeviceCreationFlags.BgraSupport,
                                     [FeatureLevel.Level_11_1, FeatureLevel.Level_11_0, FeatureLevel.Level_10_0],
                                     out ID3D11Device? dev);
 
@@ -110,8 +187,7 @@ public sealed class DxgiCapture : IDisposable
                                     _duplication = dup;
                                     _desktopWidth = w;
                                     _desktopHeight = h;
-                                    _activeBackend = "dxgi";
-                                    Console.WriteLine($"[DxgiCapture] Initialized DXGI on adapter={adesc.Description} output={odesc.DeviceName} ({w}x{h})");
+                                    LogBackendOnce("dxgi", $"adapter={adesc.Description} output={odesc.DeviceName} {w}x{h}");
                                     return true;
                                 }
                                 catch
@@ -128,16 +204,28 @@ public sealed class DxgiCapture : IDisposable
                 }
             }
 
-            Console.WriteLine("[DxgiCapture] DXGI duplication unavailable on all adapters; using gdi_fallback.");
             _dxgiUnavailable = true;
-            _activeBackend = "gdi_fallback";
+            if (TryProbeWgc())
+            {
+                LogBackendOnce("wgc", $"Windows.Graphics.Capture {_desktopWidth}x{_desktopHeight}");
+            }
+            else
+            {
+                LogBackendOnce("gdi_fallback", "DXGI unsupported and WGC unavailable");
+            }
             return false;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[DxgiCapture] DXGI init error ({ex.Message}); using gdi_fallback.");
             _dxgiUnavailable = true;
-            _activeBackend = "gdi_fallback";
+            if (TryProbeWgc())
+            {
+                LogBackendOnce("wgc", $"DXGI init error: {ex.Message}");
+            }
+            else
+            {
+                LogBackendOnce("gdi_fallback", $"DXGI init error: {ex.Message}");
+            }
             return false;
         }
     }
@@ -320,6 +408,119 @@ public sealed class DxgiCapture : IDisposable
         return GetPrimaryCaptureRect();
     }
 
+    private Bitmap? TryCaptureBitmapWgc()
+    {
+        try
+        {
+            var hMon = MonitorFromPoint(new POINT { X = 0, Y = 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if (hMon == IntPtr.Zero) return null;
+
+            using var dev = D3D11.D3D11CreateDevice(DriverType.Hardware, DeviceCreationFlags.BgraSupport);
+            using var dxgiDev = dev.QueryInterface<IDXGIDevice>();
+            int hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDev.NativePointer, out IntPtr winrtDevPtr);
+            if (hr != 0 || winrtDevPtr == IntPtr.Zero) return null;
+
+            try
+            {
+                using var winrtDev = MarshalInterface<IDirect3DDevice>.FromAbi(winrtDevPtr);
+                var interop = GraphicsCaptureItem.As<IGraphicsCaptureItemInterop>();
+                var iid = new Guid("79C3F95B-31F7-4EC2-A464-632EF5D30760");
+                IntPtr itemPtr = interop.CreateForMonitor(hMon, ref iid);
+                if (itemPtr == IntPtr.Zero) return null;
+
+                try
+                {
+                    var item = MarshalInterface<GraphicsCaptureItem>.FromAbi(itemPtr);
+                    using var pool = Direct3D11CaptureFramePool.CreateFreeThreaded(
+                        winrtDev, DirectXPixelFormat.B8G8R8A8UIntNormalized, 1, item.Size);
+                    using var session = pool.CreateCaptureSession(item);
+                    try { session.IsCursorCaptureEnabled = false; } catch { }
+
+                    using var mre = new ManualResetEventSlim(false);
+                    Direct3D11CaptureFrame? captured = null;
+                    pool.FrameArrived += (sender, _) =>
+                    {
+                        var f = sender.TryGetNextFrame();
+                        if (f is not null)
+                        {
+                            captured = f;
+                            mre.Set();
+                        }
+                    };
+                    session.StartCapture();
+                    bool got = mre.Wait(450);
+                    if (!got || captured is null) return null;
+
+                    using (captured)
+                    {
+                        var size = captured.ContentSize;
+                        var surfObj = WinRT.CastExtensions.As<IDirect3DDxgiInterfaceAccess>(captured.Surface);
+                        var texIid = typeof(ID3D11Texture2D).GUID;
+                        IntPtr texPtr = surfObj.GetInterface(ref texIid);
+                        using var srcTex = new ID3D11Texture2D(texPtr);
+
+                        var desc = srcTex.Description;
+                        desc.BindFlags = BindFlags.None;
+                        desc.CPUAccessFlags = CpuAccessFlags.Read;
+                        desc.Usage = ResourceUsage.Staging;
+                        desc.MiscFlags = ResourceOptionFlags.None;
+
+                        using var staging = dev.CreateTexture2D(desc);
+                        dev.ImmediateContext.CopyResource(staging, srcTex);
+                        var mapped = dev.ImmediateContext.Map(staging, 0, MapMode.Read);
+                        try
+                        {
+                            var bmp = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppArgb);
+                            var bmpData = bmp.LockBits(
+                                new Rectangle(0, 0, size.Width, size.Height),
+                                ImageLockMode.WriteOnly,
+                                PixelFormat.Format32bppArgb);
+                            try
+                            {
+                                int rowBytes = size.Width * 4;
+                                var rowBuf = new byte[rowBytes];
+                                for (int y = 0; y < size.Height; y++)
+                                {
+                                    Marshal.Copy(mapped.DataPointer + y * (int)mapped.RowPitch, rowBuf, 0, rowBytes);
+                                    Marshal.Copy(rowBuf, 0, bmpData.Scan0 + y * bmpData.Stride, rowBytes);
+                                }
+                            }
+                            finally
+                            {
+                                bmp.UnlockBits(bmpData);
+                            }
+                            return bmp;
+                        }
+                        finally
+                        {
+                            dev.ImmediateContext.Unmap(staging, 0);
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.Release(itemPtr);
+                }
+            }
+            finally
+            {
+                Marshal.Release(winrtDevPtr);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [ComImport]
+    [Guid("A9B3D012-3DF2-4EE3-B8D1-8695F457D3C1")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IDirect3DDxgiInterfaceAccess
+    {
+        IntPtr GetInterface([In] ref Guid iid);
+    }
+
     public Bitmap CaptureBitmap(CaptureRect rect)
     {
         var bmp = new Bitmap(Math.Max(1, rect.Width), Math.Max(1, rect.Height), PixelFormat.Format32bppArgb);
@@ -369,11 +570,17 @@ public sealed class DxgiCapture : IDisposable
         string backend;
         lock (_lock)
         {
-            backend = EnsureDxgiInitialized() ? "dxgi" : "gdi_fallback";
+            if (EnsureDxgiInitialized())
+                backend = "dxgi";
+            else if (_wgcAvailable)
+                backend = "wgc";
+            else
+                backend = "gdi_fallback";
+            _activeBackend = backend;
         }
 
         var rect = GetPrimaryCaptureRect();
-        using var bmp = CaptureBitmap(rect);
+        using var bmp = backend == "wgc" ? (TryCaptureBitmapWgc() ?? CaptureBitmap(rect)) : CaptureBitmap(rect);
         string hash = HashBitmapSample(bmp);
         string? jpegB64 = null;
 
@@ -467,7 +674,7 @@ public sealed class DxgiCapture : IDisposable
         _streamCts = new CancellationTokenSource();
         var ct = _streamCts.Token;
         _streamTask = Task.Run(() => StreamLoopAsync(intervalMs, maxWidth, quality, ct), ct);
-        Console.WriteLine($"[DxgiCapture] Started change-gated stream (max_fps={safeFps:0.0}, interval={intervalMs}ms)");
+        DriverLogger.Info("capture.stream", $"Started change-gated stream (max_fps={safeFps:0.0}, interval={intervalMs}ms, backend={ActiveBackend})");
     }
 
     public void StopStream()

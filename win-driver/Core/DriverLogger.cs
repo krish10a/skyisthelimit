@@ -19,6 +19,8 @@ public static class DriverLogger
         "logs");
     private static readonly string LogFile = Path.Combine(LogDir, "windriver.log");
 
+    public static readonly AsyncLocal<string?> CurrentTraceId = new();
+
     public static event Action<string, string, object?>? LogEmitted;
 
     public static string LogsDirectory => LogDir;
@@ -38,12 +40,13 @@ public static class DriverLogger
     private static void Write(string level, string eventName, string message, object? data, bool forward)
     {
         string ts = DateTime.UtcNow.ToString("O");
+        string traceId = string.IsNullOrWhiteSpace(CurrentTraceId.Value) ? "sys" : CurrentTraceId.Value!;
         string dataJson = string.Empty;
         if (data is not null)
         {
             try { dataJson = JsonSerializer.Serialize(data); } catch { }
         }
-        string line = $"[{ts}] [{level}] [{eventName}] {message}" +
+        string line = $"[{ts}] [{level}] [{traceId}] [{eventName}] {message}" +
                       (string.IsNullOrEmpty(dataJson) ? string.Empty : $" | {dataJson}");
 
         lock (LockObj)
@@ -62,7 +65,7 @@ public static class DriverLogger
 
         if (forward)
         {
-            try { LogEmitted?.Invoke(level, eventName, new { message, data }); } catch { }
+            try { LogEmitted?.Invoke(level, eventName, new { trace_id = traceId, message, data }); } catch { }
         }
     }
 

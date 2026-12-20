@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import time
 from typing import Any, Awaitable, Callable
@@ -12,10 +13,23 @@ from config import Config
 from ipc.browser_server import BrowserBridgeError, BrowserBridgeServer
 from ipc.windriver_client import RpcError, WinDriverClient
 from safety.guardrails import ActionTier, Guardrails
+from telemetry import trace_event
 
 logger = logging.getLogger(__name__)
 
 ConfirmCallback = Callable[[str], Awaitable[bool]]
+FrameCallback = Callable[[bytes], Awaitable[None]]
+
+_MUTATING_UI_TOOLS = frozenset({
+    "app_launch_or_focus",
+    "uia_act",
+    "input_click_phys",
+    "input_click_norm",
+    "vision_click",
+    "input_type_text",
+    "input_key_combo",
+    "browser_act",
+})
 
 
 def build_function_declarations(mcp_bridge: Any | None = None) -> list[types.FunctionDeclaration]:
@@ -462,6 +476,8 @@ class ToolExecutor:
         grounder: Any | None = None,
         mcp_bridge: Any | None = None,
         abort_event: asyncio.Event | None = None,
+        on_frame: FrameCallback | None = None,
+        verify_effects: bool = True,
     ) -> None:
         self.config = config
         self.windriver = windriver
@@ -472,8 +488,97 @@ class ToolExecutor:
         self.grounder = grounder
         self.mcp_bridge = mcp_bridge
         self.abort_event = abort_event
+        self.on_frame = on_frame
+        self.verify_effects = verify_effects
         self._last_tab_url: dict[int | str, str] = {}
         self._last_ref_labels: dict[int, str] = {}
+
+    async def _push_frame_from_cap(self, cap: dict[str, Any] | None) -> None:
+        if not cap or cap.get("redacted") or self.on_frame is None:
+            return
+        b64 = cap.get("jpeg_b64")
+        if not b64:
+            return
+        try:
+            await self.on_frame(base64.b64decode(b64))
+        except Exception:
+            pass
+
+    async def _capture_light_state(self, *, include_image: bool = False) -> dict[str, Any]:
+        try:
+            return await self.windriver.screen_capture_state(max_width=1024, quality=60, include_image=include_image) or {}
+        except Exception:
+            return {}
+
+    async def _execute_and_verify(self, name: str, params: dict[str, Any]) -> Any:
+        before = await self._capture_light_state(include_image=False)
+        before_hash = before.get("screen_hash")
+        before_hwnd = before.get("hwnd")
+        before_title = before.get("title")
+
+        result = await self._dispatch(name, params)
+
+        # Wait briefly for UI/window effect
+        await asyncio.sleep(0.24)
+        after = await self._capture_light_state(include_image=bool(self.on_frame))
+        await self._push_frame_from_cap(after)
+
+        after_hash = after.get("screen_hash")
+        after_hwnd = after.get("hwnd")
+        after_title = after.get("title")
+
+        # Determine ground-truth effect
+        screen_changed = bool(before_hash and after_hash and before_hash != "REDACTED" and after_hash != "REDACTED" and before_hash != after_hash)
+        window_changed = bool((after_hwnd and after_hwnd != before_hwnd) or (after_title and after_title != before_title))
+        verified = screen_changed or window_changed
+
+        # Automatic UIA no-op click fallback for Electron / WebView2 / WhatsApp Desktop ListItem controls
+        if (
+            name == "uia_act"
+            and str(params.get("action") or "").lower() in ("invoke", "select", "toggle")
+            and isinstance(result, dict)
+            and result.get("ok")
+            and not verified
+        ):
+            rect = result.get("rect")
+            if isinstance(rect, dict) and rect.get("width", 0) > 2 and rect.get("height", 0) > 2:
+                cx = int(rect["x"] + rect["width"] / 2)
+                cy = int(rect["y"] + rect["height"] / 2)
+                expected_hwnd = after_hwnd or before_hwnd or None
+                try:
+                    click_res = await self.windriver.input_click_phys(
+                        cx, cy, button="left", expected_hwnd=expected_hwnd, show_reticle=True
+                    )
+                    await asyncio.sleep(0.26)
+                    after2 = await self._capture_light_state(include_image=bool(self.on_frame))
+                    await self._push_frame_from_cap(after2)
+                    s2 = bool(before_hash and after2.get("screen_hash") and after2.get("screen_hash") != "REDACTED" and after2.get("screen_hash") != before_hash)
+                    w2 = bool((after2.get("hwnd") and after2.get("hwnd") != before_hwnd) or (after2.get("title") and after2.get("title") != before_title))
+                    verified = s2 or w2
+                    screen_changed = s2
+                    window_changed = w2
+                    after = after2
+                    result["noop_fallback_click"] = {"cx": cx, "cy": cy, "click": click_res, "screen_changed": s2}
+                    trace_event("uia", "noop_fallback_click", data={"cx": cx, "cy": cy, "screen_changed": s2, "window_changed": w2})
+                except Exception as exc:
+                    result["noop_fallback_error"] = str(exc)
+
+        if name == "browser_act" and isinstance(result, dict) and result.get("ok"):
+            verified = True
+
+        if isinstance(result, dict):
+            result["verified_effect"] = verified
+            result["screen_changed"] = screen_changed
+            result["window_changed"] = window_changed
+            result["before_foreground"] = {"hwnd": before_hwnd, "title": before_title, "process": before.get("process")}
+            result["after_foreground"] = {"hwnd": after.get("hwnd"), "title": after.get("title"), "process": after.get("process")}
+            if not verified:
+                result["status"] = "no_effect"
+                result["next_action_hint"] = (
+                    "NO VISUAL OR WINDOW CHANGE DETECTED. Do NOT tell the user it is done. "
+                    "Re-inspect fresh UIA/screen and retry using the next rung (UIA bbox physical click -> OCR -> vision_click)."
+                )
+        return result
 
     async def execute(self, name: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         params = dict(args or {})
@@ -506,7 +611,10 @@ class ToolExecutor:
                 return {"ok": False, "error": "USER_CANCELLED", "message": f"Denied: {decision.summary}"}
 
         try:
-            result = await self._dispatch(name, params)
+            if self.verify_effects and name in _MUTATING_UI_TOOLS:
+                result = await self._execute_and_verify(name, params)
+            else:
+                result = await self._dispatch(name, params)
             elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
             return {"ok": True, "result": result, "elapsed_ms": elapsed_ms}
         except (RpcError, BrowserBridgeError, ConnectionError, TimeoutError, ValueError) as exc:

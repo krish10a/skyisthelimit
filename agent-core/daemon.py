@@ -25,9 +25,11 @@ from ipc.browser_server import BrowserBridgeServer
 from ipc.windriver_client import WinDriverClient
 from mcp_bridge.client import McpBridge
 from safety.guardrails import Guardrails
-from telemetry import SessionAuditLogger, new_trace_id, trace_event
+from telemetry import SessionAuditLogger, new_trace_id, trace_event, trace_scope
 from voice.audio_stream import AudioStreamManager
 from voice.vad_stt import LocalVoicePipeline, UtteranceResult
+from voice.wake_ack import WakeAckPlayer
+from voice.wake_word import WakeMatch, WakeWordEngine
 
 logger = logging.getLogger("winskydive.daemon")
 
@@ -59,12 +61,21 @@ class AgentHub:
         self._active_task: asyncio.Task[None] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._live_streaming = False
+        self._last_activity_ts: float = time.monotonic()
+        self._idle_watch_task: asyncio.Task[None] | None = None
+        self.standby_mode: bool = False
 
         self.audio = AudioStreamManager(echo_gate=self.echo_gate)
+        self.wake_ack = WakeAckPlayer()
         self.local_voice = LocalVoicePipeline(
             preset=config.voice_stt_preset,
             on_level=self._on_voice_level_sync,
             on_utterance=self._on_local_utterance_sync,
+        )
+        self.wake_engine = WakeWordEngine(
+            self.local_voice,
+            phrases=config.wake_phrases,
+            on_wake=self._on_wake_detected_sync,
         )
 
         self.browser = BrowserBridgeServer(
@@ -99,6 +110,7 @@ class AgentHub:
             grounder=self.grounder,
             mcp_bridge=self.mcp_bridge,
             abort_event=self.abort_event,
+            on_frame=self._push_live_frame_bytes,
         )
         self.live = LiveSessionManager(
             config=config,
@@ -114,7 +126,132 @@ class AgentHub:
             ),
             on_audio=self.audio.enqueue_playback,
             on_interrupted=self.audio.flush_playback,
+            on_quota_exhausted=self._on_quota_exhausted_sync,
+            on_idle_disconnect=self._on_idle_disconnect_sync,
+            on_speech_onset=self._on_speech_onset_sync,
+            on_activity=self._touch_activity,
         )
+
+    def _touch_activity(self) -> None:
+        self._last_activity_ts = time.monotonic()
+
+    async def _push_live_frame_bytes(self, jpeg_bytes: bytes) -> None:
+        if self.live.is_live_active and jpeg_bytes:
+            await self.live.send_video_frame(jpeg_bytes)
+
+    def _on_speech_onset_sync(self) -> None:
+        self._touch_activity()
+        if self._loop and self.windriver.is_connected and self.live.is_live_active:
+            asyncio.create_task(self._push_fresh_screen_frame())
+
+    async def _push_fresh_screen_frame(self) -> None:
+        try:
+            cap = await self.windriver.screen_capture_state(max_width=1024, quality=60, include_image=True)
+            if cap and not cap.get("redacted") and cap.get("jpeg_b64"):
+                await self.live.send_video_frame(base64.b64decode(cap["jpeg_b64"]))
+        except Exception:
+            pass
+
+    def _on_quota_exhausted_sync(self, err: str) -> None:
+        self._live_streaming = False
+        if self._loop:
+            asyncio.create_task(self._safe_ui_state("error", "Gemini quota reached — click mic or Retry later", "Live"))
+
+    def _on_idle_disconnect_sync(self) -> None:
+        if self._loop and self._live_streaming:
+            asyncio.create_task(self.enter_wake_standby(reason="idle_1008"))
+
+    def _on_wake_detected_sync(self, match: WakeMatch, decode_ms: float) -> None:
+        if not self._loop:
+            return
+        self._loop.call_soon_threadsafe(
+            lambda: asyncio.create_task(self._handle_wake(match, decode_ms))
+        )
+
+    async def _handle_wake(self, match: WakeMatch, decode_ms: float) -> None:
+        with trace_scope() as tid:
+            trace_event(
+                "wake",
+                "detected",
+                trace_id=tid,
+                elapsed_ms=decode_ms,
+                data={"phrase": match.phrase, "remainder": match.remainder[:120]},
+            )
+            self.wake_engine.stop()
+            self.standby_mode = False
+            self._touch_activity()
+
+            # 1. Play cached local "Yes, sir." immediately (< 10 ms, $0 tokens)
+            pcm = self.wake_ack.get_pcm_bytes()
+            if pcm:
+                self.audio.start(self._loop)
+                self.audio.enqueue_playback(pcm)
+
+            # 2. If user spoke an inline command ("Hey Sky, open WhatsApp"), run it immediately!
+            if match.remainder:
+                local = self.router.route(match.remainder)
+                if local is not None:
+                    await self.handle_command(match.remainder)
+                    if self.config.wake_word_enabled and not self._live_streaming:
+                        await self.enter_wake_standby(reason="post_inline_gear0")
+                    return
+
+            # 3. Connect/resume Gemini Live + screen stream in parallel while "Yes, sir." plays
+            self.live.clear_quota_pause()
+            await self.start_live_mode()
+            if match.remainder:
+                self.submit_command_background(match.remainder)
+
+    async def enter_wake_standby(self, reason: str = "idle_sleep") -> None:
+        trace_event("daemon", "enter_wake_standby", data={"reason": reason})
+        if self._live_streaming:
+            self._live_streaming = False
+            self.audio.stop()
+            try:
+                if self.windriver.is_connected:
+                    await self.windriver.screen_stop_stream()
+            except Exception:
+                pass
+            await self.live.close()
+        self.standby_mode = True
+        if self.config.wake_word_enabled:
+            try:
+                self.wake_engine.start()
+            except Exception as exc:
+                logger.warning("Wake engine could not start: %s", exc)
+        await self._safe_ui_state("idle", "Say 'Hey Sky'", None)
+        await self._push_status()
+
+    async def start_live_mode(self) -> None:
+        if not self.config.gemini_api_key:
+            await self._safe_ui_state("error", "Set GEMINI_API_KEY for Skydive Live", "Live")
+            return
+        self.standby_mode = False
+        self.wake_engine.stop()
+        self._live_streaming = True
+        self._touch_activity()
+        self.audio.set_muted(False)
+        self.audio.start(self._loop)
+        self.live.start_full_duplex(self.audio.uplink_queue)
+        await self._safe_ui_state("listening", "Live…", "Live")
+        try:
+            await self.windriver.screen_start_stream(max_fps=1.0, max_width=1024, quality=60)
+        except Exception as exc:
+            logger.warning("Could not start screen stream: %s", exc)
+        asyncio.create_task(self._push_fresh_screen_frame())
+        await self._push_status()
+        if not self._idle_watch_task or self._idle_watch_task.done():
+            self._idle_watch_task = asyncio.create_task(self._idle_sleep_watchdog(), name="idle-sleep-watchdog")
+
+    async def _idle_sleep_watchdog(self) -> None:
+        while self._live_streaming and not self.shutdown_event.is_set():
+            await asyncio.sleep(1.0)
+            idle_s = time.monotonic() - self._last_activity_ts
+            has_active_cmd = self._active_task is not None and not self._active_task.done()
+            if idle_s >= self.config.idle_sleep_seconds and not has_active_cmd and not self.live._vad_gate.in_speech:
+                logger.info("Idle for %.1fs (>= %.1fs); dropping to wake standby.", idle_s, self.config.idle_sleep_seconds)
+                await self.enter_wake_standby(reason="idle_sleep_timeout")
+                return
 
     def _on_browser_status(self, connected: bool, info: dict[str, Any]) -> None:
         state = "Connected" if connected else "Disconnected"
@@ -150,13 +287,17 @@ class AgentHub:
             if fut and not fut.done():
                 fut.set_result(approved)
         elif event == "ui.button_click":
-            trace_event("ui", "button_click", data=data)
+            with trace_scope():
+                trace_event("ui", "button_click", data=data)
         elif event == "driver.log":
+            payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+            fwd_tid = str(payload.get("trace_id") or data.get("trace_id") or "sys")
             trace_event(
                 "windriver",
-                str(data.get("event") or data.get("category") or "log"),
+                str(data.get("event_name") or data.get("event") or data.get("category") or "log"),
                 level=str(data.get("level") or "INFO"),
-                data={"msg": str(data.get("message") or data.get("msg") or "")[:600]},
+                trace_id=fwd_tid,
+                data={"msg": str(payload.get("message") or data.get("message") or "")[:600]},
             )
         elif event == "ui.voice_toggle":
             asyncio.create_task(self.toggle_voice())
@@ -223,19 +364,8 @@ class AgentHub:
             return
 
         if self.voice_mode == "live":
-            if not self.config.gemini_api_key:
-                await self._safe_ui_state("error", "Set GEMINI_API_KEY for Skydive Live", "Live")
-                return
-            self._live_streaming = True
-            self.audio.set_muted(False)
-            self.audio.start(self._loop)
-            self.live.start_full_duplex(self.audio.uplink_queue)
-            await self._safe_ui_state("listening", "Live…", "Live")
-            try:
-                await self.windriver.screen_start_stream(max_fps=1.0, max_width=1024, quality=60)
-            except Exception as exc:
-                logger.warning("Could not start screen stream: %s", exc)
-            await self._push_status()
+            self.live.clear_quota_pause()
+            await self.start_live_mode()
         else:
             try:
                 if not self.local_voice.is_ready:
@@ -343,60 +473,61 @@ class AgentHub:
 
     async def handle_command(self, user_text: str) -> None:
         self.abort_event.clear()
-        trace_id = new_trace_id()
-        t0 = time.perf_counter()
-        trace_event("agent", "command_received", trace_id=trace_id, data={"text": user_text[:240]})
+        self._touch_activity()
+        with trace_scope() as trace_id:
+            t0 = time.perf_counter()
+            trace_event("agent", "command_received", trace_id=trace_id, data={"text": user_text[:240]})
 
-        local = self.router.route(user_text)
-        if local is not None:
-            await self._safe_ui_state("busy", local.description, "Gear 0")
-            res = await self.tool_executor.execute(local.tool, local.args)
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            print(f"[Gear 0 Local | {local.tool} | {elapsed_ms:.0f} ms] ok={res.get('ok')}")
-            if res.get("ok"):
-                print(f"  {res.get('result')}")
-                self.audit.log(gear="0", command=user_text, tools=[local.tool], elapsed_ms=elapsed_ms, status="ok", trace_id=trace_id)
-                trace_event("gear0", "command_done", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"tool": local.tool, "ok": True})
+            local = self.router.route(user_text)
+            if local is not None:
+                await self._safe_ui_state("busy", local.description, "Gear 0")
+                res = await self.tool_executor.execute(local.tool, local.args)
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                print(f"[Gear 0 Local | {local.tool} | {elapsed_ms:.0f} ms] ok={res.get('ok')}")
+                if res.get("ok"):
+                    print(f"  {res.get('result')}")
+                    self.audit.log(gear="0", command=user_text, tools=[local.tool], elapsed_ms=elapsed_ms, status="ok", trace_id=trace_id)
+                    trace_event("gear0", "command_done", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"tool": local.tool, "ok": True})
+                    await self._safe_ui_state("idle", None, None)
+                else:
+                    err_msg = str(res.get("error") or "Error")
+                    print(f"  ERROR: {err_msg} {res.get('message', '')}")
+                    self.audit.log(
+                        gear="0",
+                        command=user_text,
+                        tools=[local.tool],
+                        elapsed_ms=elapsed_ms,
+                        status="blocked" if "BLOCKED_" in err_msg else "error",
+                        error=err_msg,
+                        redacted="BLOCKED_PRIVACY" in err_msg,
+                        trace_id=trace_id,
+                    )
+                    trace_event("gear0", "command_error", level="WARN", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"tool": local.tool, "error": err_msg})
+                    await self._safe_ui_state("error", err_msg, "Gear 0")
+                return
+
+            if not self.config.gemini_api_key:
+                msg = "Set GEMINI_API_KEY in .env to run Gear 1/2 goals."
+                print(f"[Gear 1 Unavailable] {msg}")
+                await self._safe_ui_state("error", msg, "Gear 1")
+                return
+
+            try:
+                await self._safe_ui_state("busy", user_text[:48], "Gear 1")
+                print(f"[Gear 1 {self.config.gemini_live_model}] ", end="", flush=True)
+                await self.live.run_turn(user_text)
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                print(f"\n[Gear 1 Done | {elapsed_ms:.0f} ms]")
+                self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="ok", trace_id=trace_id)
+                trace_event("gear1", "command_done", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"ok": True})
                 await self._safe_ui_state("idle", None, None)
-            else:
-                err_msg = str(res.get("error") or "Error")
-                print(f"  ERROR: {err_msg} {res.get('message', '')}")
-                self.audit.log(
-                    gear="0",
-                    command=user_text,
-                    tools=[local.tool],
-                    elapsed_ms=elapsed_ms,
-                    status="blocked" if "BLOCKED_" in err_msg else "error",
-                    error=err_msg,
-                    redacted="BLOCKED_PRIVACY" in err_msg,
-                    trace_id=trace_id,
-                )
-                trace_event("gear0", "command_error", level="WARN", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"tool": local.tool, "error": err_msg})
-                await self._safe_ui_state("error", err_msg, "Gear 0")
-            return
-
-        if not self.config.gemini_api_key:
-            msg = "Set GEMINI_API_KEY in .env to run Gear 1/2 goals."
-            print(f"[Gear 1 Unavailable] {msg}")
-            await self._safe_ui_state("error", msg, "Gear 1")
-            return
-
-        try:
-            await self._safe_ui_state("busy", user_text[:48], "Gear 1")
-            print(f"[Gear 1 {self.config.gemini_live_model}] ", end="", flush=True)
-            await self.live.run_turn(user_text)
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            print(f"\n[Gear 1 Done | {elapsed_ms:.0f} ms]")
-            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="ok", trace_id=trace_id)
-            trace_event("gear1", "command_done", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"ok": True})
-            await self._safe_ui_state("idle", None, None)
-        except Exception as exc:
-            logger.exception("Command execution failed")
-            elapsed_ms = (time.perf_counter() - t0) * 1000
-            self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="error", error=str(exc), trace_id=trace_id)
-            trace_event("gear1", "command_error", level="ERROR", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"error": str(exc)[:300]})
-            print(f"\n[Gear 1 Error] {exc}")
-            await self._safe_ui_state("error", str(exc)[:60], "Gear 1")
+            except Exception as exc:
+                logger.exception("Command execution failed")
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                self.audit.log(gear="1", command=user_text, elapsed_ms=elapsed_ms, status="error", error=str(exc), trace_id=trace_id)
+                trace_event("gear1", "command_error", level="ERROR", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"error": str(exc)[:300]})
+                print(f"\n[Gear 1 Error] {exc}")
+                await self._safe_ui_state("error", str(exc)[:60], "Gear 1")
 
     async def start(self) -> str:
         self._loop = asyncio.get_running_loop()

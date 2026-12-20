@@ -10,6 +10,8 @@ from typing import Any, Callable
 import websockets
 from websockets.asyncio.server import Server, ServerConnection
 
+from telemetry import current_trace_id, trace_event
+
 logger = logging.getLogger(__name__)
 
 
@@ -126,7 +128,8 @@ class BrowserBridgeServer:
             raise BrowserBridgeError("BROWSER_EXT_DISCONNECTED: Load browser-ext/ in Chrome/Edge first.")
 
         req_id = f"br_{uuid.uuid4().hex[:10]}"
-        payload = {"id": req_id, "method": method, "params": params or {}}
+        trace_id = current_trace_id.get()
+        payload = {"id": req_id, "method": method, "params": params or {}, "trace_id": trace_id}
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
 
@@ -138,14 +141,18 @@ class BrowserBridgeServer:
             self._pending.pop(req_id, None)
             elapsed_ms = (time.perf_counter() - t0) * 1000
             logger.error("Browser RPC failed method=%s elapsed_ms=%.1f err=%s", method, elapsed_ms, exc)
+            trace_event("browser_ext", f"{method}.fail", level="ERROR", trace_id=trace_id, elapsed_ms=elapsed_ms, data={"error": str(exc)[:200]})
             raise
 
+        resp_trace = str(resp.get("trace_id") or trace_id)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
         if not resp.get("ok"):
             err = str(resp.get("error") or "UNKNOWN_BROWSER_ERROR")
-            elapsed_ms = (time.perf_counter() - t0) * 1000
             logger.error("Browser RPC error method=%s elapsed_ms=%.1f err=%s", method, elapsed_ms, err)
+            trace_event("browser_ext", f"{method}.err", level="ERROR", trace_id=resp_trace, elapsed_ms=elapsed_ms, data={"error": err, "meta": resp.get("meta")})
             raise BrowserBridgeError(f"{method}: {err}")
 
+        trace_event("browser_ext", f"{method}.ok", trace_id=resp_trace, elapsed_ms=elapsed_ms, data=resp.get("meta") or {})
         return resp.get("result")
 
     # Convenience typed methods

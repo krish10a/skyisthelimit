@@ -284,10 +284,19 @@
 
     const target = findTarget(params);
     if (!target) {
-      return { ok: false, error: "ELEMENT_NOT_FOUND" };
+      return {
+        ok: false,
+        error: "ELEMENT_NOT_FOUND",
+        hint: "Ref not found in current DOM snapshot; call browser_dom_snapshot to refresh refs.",
+      };
     }
 
     target.scrollIntoView({ behavior: "instant", block: "center" });
+
+    if (action === "focus") {
+      target.focus();
+      return { ok: true, action: "focus", focused: true };
+    }
 
     if (action === "click") {
       target.focus();
