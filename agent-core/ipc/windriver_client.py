@@ -466,3 +466,54 @@ class WinDriverClient:
 
     async def clipboard_set(self, text: str) -> dict[str, Any]:
         return await self.call("system.clipboard_set", {"text": text})
+
+    # v3.0.1: State ID, Frame-Settle, Summon Context, Overlay Coaching, Grace Window, UIA invoke_ref
+    async def state_get(self) -> dict[str, Any]:
+        return await self.call("state.get")
+
+    async def capture_wait_settled(
+        self,
+        *,
+        sample_ms: int = 80,
+        stable_frames: int = 2,
+        timeout_ms: int = 1800,
+    ) -> dict[str, Any]:
+        return await self.call(
+            "capture.wait_settled",
+            {"sample_ms": sample_ms, "stable_frames": stable_frames, "timeout_ms": timeout_ms},
+        )
+
+    async def context_summon_snapshot(self) -> dict[str, Any]:
+        return await self.call("context.summon_snapshot")
+
+    async def uia_invoke_ref(
+        self,
+        ref_id: int,
+        state_id: str,
+        action: str = "invoke",
+        *,
+        value: str | None = None,
+        enter: bool = False,
+        expected_state_id: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"ref_id": ref_id, "state_id": state_id, "action": action, "enter": enter}
+        if value is not None:
+            params["value"] = value
+        if expected_state_id is not None:
+            params["expected_state_id"] = expected_state_id
+        return await self.call("uia.invoke_ref", params)
+
+    async def overlay_annotate(self, annotations: list[dict[str, Any]]) -> dict[str, Any]:
+        return await self.call("overlay.annotate", {"annotations": annotations})
+
+    async def overlay_edge_glow(self, active: bool) -> dict[str, Any]:
+        return await self.call("overlay.edge_glow", {"active": active})
+
+    async def overlay_show_review_pointer(self, x: int, y: int, label: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"x": x, "y": y}
+        if label is not None:
+            params["label"] = label
+        return await self.call("overlay.show_review_pointer", params)
+
+    async def input_set_grace_window(self, duration_ms: int = 1000) -> dict[str, Any]:
+        return await self.call("input.set_grace_window", {"duration_ms": duration_ms})

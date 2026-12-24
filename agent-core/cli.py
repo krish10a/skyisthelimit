@@ -184,9 +184,27 @@ def main() -> int:
     parser.add_argument("--trace", type=str, default=None, help="Filter logs by trace_id")
     parser.add_argument("--follow", action="store_true", help="Tail log file live")
     parser.add_argument("--open", action="store_true", help="Open %%LOCALAPPDATA%%\\WinSkydive\\logs in Explorer")
+    parser.add_argument("--skills", action="store_true", help="List loaded declarative skills")
+    parser.add_argument("--memory", action="store_true", help="Show procedural memory stats")
+    parser.add_argument("--memory-clear", action="store_true", help="Clear all procedural memory")
     args = parser.parse_args()
     if args.doctor:
         return asyncio.run(run_doctor())
+    if args.skills:
+        from skills.skill_loader import load_skills
+        skills = load_skills()
+        for s in skills:
+            print(f"- {s.name}: {s.description} (triggers: {', '.join(s.triggers)})")
+        print(f"Total skills: {len(skills)}")
+        return 0
+    if args.memory or args.memory_clear:
+        from memory.procedural_store import ProceduralStore
+        store = ProceduralStore()
+        if args.memory_clear:
+            store.clear_all()
+            print("Procedural memory cleared.")
+        print(f"Memory stats: {store.stats()} (db: {store.db_path})")
+        return 0
     if args.logs or args.open:
         return run_logs(args)
     asyncio.run(run_cli())

@@ -252,6 +252,7 @@ public sealed class WsServer : IDisposable
                 // Milestone 2: Native UIA3 Worker
                 "uia.snapshot" => await HandleUiaSnapshotAsync(req.Params).ConfigureAwait(false),
                 "uia.act" => await HandleUiaActAsync(req.Params).ConfigureAwait(false),
+                "uia.invoke_ref" => await HandleUiaInvokeRefAsync(req.Params).ConfigureAwait(false),
 
                 // Milestone 2: Optimus-safe DXGI Screen Settle & Capture State
                 "screen.wait_settle" => await HandleScreenWaitSettleAsync(req.Params).ConfigureAwait(false),
@@ -663,6 +664,40 @@ public sealed class WsServer : IDisposable
             redacted = blocked,
             selected_text = blocked ? null : "",
         };
+    }
+
+    private object? CheckExpectedStateId(JsonElement? p)
+    {
+        string? expected = GetStringParam(p, "expected_state_id");
+        if (string.IsNullOrWhiteSpace(expected)) return null;
+        string actual = StateId.Compute(_windows);
+        if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+        {
+            return new
+            {
+                ok = false,
+                error = "STALE_STATE",
+                expected_state_id = expected,
+                actual_state_id = actual,
+                foreground = _windows.GetForeground(),
+            };
+        }
+        return null;
+    }
+
+    private async Task<object> HandleUiaInvokeRefAsync(JsonElement? p)
+    {
+        var stale = CheckExpectedStateId(p);
+        if (stale is not null) return stale;
+
+        string snapId = GetStringParam(p, "snapshot_id") ?? GetStringParam(p, "state_id") ?? "";
+        int refId = GetIntParam(p, "ref_id") ?? GetIntParam(p, "ref")
+            ?? throw new ArgumentException("Missing required param: ref_id");
+        string action = GetStringParam(p, "action") ?? "invoke";
+        string? value = GetStringParam(p, "value") ?? GetStringParam(p, "text");
+        bool enter = GetBoolParam(p, "enter") ?? false;
+        bool allowFocus = GetBoolParam(p, "allow_focus_type") ?? false;
+        return await _uia.ActAsync(snapId, refId, action, value, enter, allowFocus).ConfigureAwait(false);
     }
 
     private object HandleInputSetGraceWindow(JsonElement? p)

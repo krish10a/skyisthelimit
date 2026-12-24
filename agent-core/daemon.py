@@ -103,6 +103,8 @@ class AgentHub:
             on_event=self._on_windriver_event,
         )
         self.grounder = VisionGrounder(config)
+        from vision.som_grounder import LazySomGrounder
+        self.som_grounder = LazySomGrounder()
         self.mcp_bridge = McpBridge()
         self.planner = PlannerStateMachine(
             config=config,
@@ -303,6 +305,8 @@ class AgentHub:
 
     async def enter_wake_standby(self, reason: str = "idle_sleep") -> None:
         trace_event("daemon", "enter_wake_standby", data={"reason": reason})
+        if hasattr(self, "som_grounder"):
+            self.som_grounder.unload()
         if self._live_streaming:
             self._live_streaming = False
             self.audio.stop()
@@ -385,6 +389,10 @@ class AgentHub:
             review_id = str(data.get("review_id") or "")
             approved = bool(data.get("approved"))
             trace_event("ui", "review_decision", data={"review_id": review_id, "approved": approved})
+            if approved and self.windriver.is_connected:
+                asyncio.create_task(self._safe_grace_window(1000))
+            if self.windriver.is_connected:
+                asyncio.create_task(self._safe_overlay_clear())
             fut = self._review_futures.pop(review_id, None)
             if fut and not fut.done():
                 fut.set_result(approved)
@@ -542,6 +550,14 @@ class AgentHub:
             return
         try:
             await self.windriver.overlay_clear()
+        except Exception:
+            pass
+
+    async def _safe_grace_window(self, duration_ms: int = 1000) -> None:
+        if not self.windriver.is_connected:
+            return
+        try:
+            await self.windriver.input_set_grace_window(duration_ms)
         except Exception:
             pass
 
