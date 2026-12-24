@@ -24,3 +24,7 @@ apps_cache.json
 Thumbs.db
 .vscode/
 .idea/
+
+# v3.0.0 build artifacts & local procedural memory DB
+dist/
+*.db

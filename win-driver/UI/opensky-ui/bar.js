@@ -33,14 +33,42 @@ video.muted = true;
 let size = { width: 240, height: 42 },
   shrink;
 const measure = document.createElement("canvas").getContext("2d");
+function uiStateForMode(m) {
+  switch (m) {
+    case "wake_standby":
+      return "wake_standby";
+    case "listening":
+    case "recording":
+      return "listening";
+    case "speaking":
+      return "speaking";
+    case "working":
+    case "thinking":
+      return "thinking";
+    case "waiting":
+    case "review":
+      return "review";
+    case "error":
+      return "error";
+    default:
+      return "idle";
+  }
+}
+
 function wantedWidth() {
   if (!$("sheet").hidden || !$("settings").hidden) return 352;
+  if (mode === "review" || mode === "waiting") return 352;
   if (mode === "idle" && (!hint || input.value))
     return over || input.value ? 320 : 240;
-  if (mode === "listening" && !said) return 190;
+  if (mode === "wake_standby") return over || input.value ? 320 : 240;
+  if ((mode === "listening" || mode === "speaking") && !said) return 190;
   const style = getComputedStyle(input);
   measure.font = style.font || style.fontSize + " sans-serif";
-  const extra = { listening: 180, paused: 88 + $("carry").offsetWidth };
+  const extra = {
+    listening: 180,
+    speaking: 180,
+    paused: 88 + $("carry").offsetWidth,
+  };
   return Math.min(
     400,
     Math.max(
@@ -77,32 +105,38 @@ function announce(text) {
 }
 function refresh() {
   const typed = !!input.value.trim();
-  const idle = mode === "idle";
-  const running = voice || busy || ["listening", "working"].includes(mode);
+  const collapsedInput = mode === "idle" || mode === "wake_standby";
+  const activeWave = mode === "listening" || mode === "speaking";
+  const thinking = mode === "working" || mode === "thinking";
+  const running = voice || busy || activeWave || thinking;
   const recording = mode === "recording";
+
+  panel.dataset.state = uiStateForMode(mode);
   panel.classList.toggle(
     "wide",
-    idle && (over || typed || !$("settings").hidden),
+    collapsedInput && (over || typed || !$("settings").hidden),
   );
-  panel.classList.toggle("listening", mode === "listening");
-  panel.classList.toggle("heard", mode === "listening" && !!said);
-  input.hidden = !idle;
+  panel.classList.toggle("listening", activeWave);
+  panel.classList.toggle("speaking", mode === "speaking");
+  panel.classList.toggle("heard", activeWave && !!said);
+  input.hidden = !collapsedInput;
   input.placeholder =
     !$("sheet").hidden && $("sheet").dataset.kind === "reply"
       ? tr("Ask a follow-up…")
-      : hint || tr("Ask Opensky…");
-  $("words").hidden = idle || (mode === "listening" && !said);
+      : hint || tr(mode === "wake_standby" ? "Say 'Hey Sky'…" : "Ask Opensky…");
+  $("words").hidden = collapsedInput || (activeWave && !said);
   $("words").textContent = said;
   $("rec").hidden = !recording;
-  $("wave").hidden = mode !== "listening";
-  $("gear").hidden = !idle || !!prefs?.wayland;
+  $("wave").hidden = !activeWave;
+  $("gear").hidden = !collapsedInput || !!prefs?.wayland;
   const open = !$("settings").hidden;
   $("gear").replaceChildren(draw(open ? "close" : "gear"));
   $("gear").title = tr(open ? "Close" : "Settings");
   $("gear").setAttribute("aria-label", $("gear").title);
   $("carry").hidden = mode !== "paused";
-  $("mark").hidden = !["working", "done"].includes(mode);
-  $("mark").className = "st " + (mode === "done" ? "ok" : "go");
+  $("mark").hidden = !["working", "thinking", "done", "error"].includes(mode);
+  $("mark").className =
+    "st " + (mode === "done" ? "ok" : mode === "error" ? "no" : "go");
   $("stop").hidden = !(running || recording);
   // Typing works without a microphone. The button then sends what's written.
   const voiceOff = prefs?.wayland || prefs?.voice === false;
@@ -115,7 +149,7 @@ function refresh() {
   $("go").replaceChildren(draw(typed ? "send" : "mic"));
   $("go").title = tr(typed ? "Send" : "Start listening");
   $("go").setAttribute("aria-label", $("go").title);
-  if (mode === "listening") wave.start();
+  if (activeWave) wave.start();
   else wave.stop();
   fit();
 }
@@ -125,7 +159,8 @@ function show(next, text = "") {
   mode = next;
   said = text;
   hint = "";
-  if (!["idle", "listening"].includes(next)) closeSheet();
+  if (!["idle", "wake_standby", "listening", "speaking", "waiting", "review"].includes(next))
+    closeSheet();
   announce(next === "listening" ? tr("Listening") : text);
   refresh();
 }
@@ -598,30 +633,108 @@ sky.on("ui", async (name, data) => {
     case "listen":
       if (!voice) beginVoice();
       break;
+    case "state": {
+      clearTimeout(startErrorTimer);
+      const rawState =
+        typeof data === "string"
+          ? data
+          : String(data?.state || "idle").trim().toLowerCase();
+      const statusText =
+        typeof data === "object" && data !== null
+          ? String(data.status_text || "")
+          : "";
+      const normalized =
+        rawState === "collapsed"
+          ? "idle"
+          : rawState === "review_sheet"
+            ? "review"
+            : rawState === "busy"
+              ? "thinking"
+              : rawState;
+
+      if (normalized === "idle") {
+        busy = false;
+        voice = false;
+        if ($("sheet").dataset.kind === "review") closeSheet();
+        show("idle");
+      } else if (normalized === "wake_standby") {
+        busy = false;
+        voice = false;
+        if ($("sheet").dataset.kind === "review") closeSheet();
+        clearTimeout(doneTimer);
+        clearInterval(recordTimer);
+        mode = "wake_standby";
+        said = "";
+        hint = statusText || "Say 'Hey Sky'";
+        announce(hint);
+        refresh();
+      } else if (normalized === "listening") {
+        busy = false;
+        if ($("sheet").dataset.kind === "review") closeSheet();
+        show("listening", statusText);
+      } else if (normalized === "speaking") {
+        busy = false;
+        if ($("sheet").dataset.kind === "review") closeSheet();
+        show("speaking", statusText);
+      } else if (normalized === "thinking") {
+        busy = true;
+        if ($("sheet").dataset.kind === "review") closeSheet();
+        const label =
+          typeof data === "object" && data?.gear && statusText
+            ? `${data.gear} · ${statusText}`
+            : statusText || tr("Thinking");
+        show("thinking", label);
+      } else if (normalized === "review") {
+        busy = false;
+        clearTimeout(doneTimer);
+        clearInterval(recordTimer);
+        mode = "review";
+        said = statusText || tr("Waiting for you");
+        hint = "";
+        announce(said);
+        refresh();
+      } else if (normalized === "error") {
+        busy = false;
+        voice = false;
+        if ($("sheet").dataset.kind === "review") closeSheet();
+        show("error", statusText || tr("Something went wrong"));
+      } else {
+        show("idle");
+      }
+      break;
+    }
     case "review":
       // The question has its own window, right on top of the bar.
-      if (data) show("waiting", tr("Waiting for you"));
-      else if (mode === "waiting") show(voice ? "listening" : "working");
+      if (data) {
+        clearTimeout(doneTimer);
+        clearInterval(recordTimer);
+        mode = "review";
+        said = tr("Waiting for you");
+        hint = "";
+        refresh();
+      } else if (mode === "waiting" || mode === "review") {
+        show(voice ? "listening" : "idle");
+      }
       break;
     case "status":
       clearTimeout(startErrorTimer);
-      if (mode === "waiting" || mode === "recording") break;
+      if (mode === "waiting" || mode === "review" || mode === "recording") break;
       if (voice) waiting = false;
-      show("working", data);
+      show("thinking", data);
       break;
     case "listening":
-      if (voice) show("listening");
+      show("listening");
       break;
     case "answering": {
       clearTimeout(startErrorTimer);
       // A reply that is still being written.
-      mode = "working";
+      mode = "thinking";
       said = tr("Answering");
       showReply(data);
       break;
     }
     case "partial":
-      if (mode === "listening") {
+      if (mode === "listening" || mode === "speaking") {
         waiting = false;
         said = data;
         refresh();
@@ -635,7 +748,7 @@ sky.on("ui", async (name, data) => {
       break;
     case "busy":
       busy = data;
-      if (!busy && ["working", "recording", "waiting"].includes(mode))
+      if (!busy && ["working", "thinking", "recording", "waiting", "review"].includes(mode))
         show(voice ? "listening" : "idle");
       refresh();
       break;

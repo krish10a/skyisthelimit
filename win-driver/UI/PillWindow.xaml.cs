@@ -13,6 +13,16 @@ namespace WinSkydive.WinDriver.UI;
 /// Hosts Opensky's exact HTML/CSS/SVG/JS renderer natively inside WPF via WebView2CompositionControl
 /// (true per-pixel alpha transparency, zero Electron/Node overhead, native Win32 drag).
 /// </summary>
+/// <remarks>
+/// Glassmorphism &amp; DWM Decision:
+/// We intentionally use pure CSS/SVG frosted glassmorphism inside WebView2CompositionControl
+/// (AllowsTransparency="True", Background="Transparent", DefaultBackgroundColor=Color.Transparent)
+/// and avoid Win32 DWM backdrop APIs (DwmEnableBlurBehindWindow, DWMWA_SYSTEMBACKDROP_TYPE,
+/// DWMWA_WINDOW_CORNER_PREFERENCE). DWM Acrylic/Mica on a dynamically resizing layered WPF
+/// WebView2CompositionControl ignores CSS border-radius, producing rectangular blur-box artifacts
+/// around the rounded pill, black frame flashes during RepositionToAnchor resize transitions
+/// (240 -> 320 -> 352 px), and broken click-through transparency outside #bar.
+/// </remarks>
 public partial class PillWindow : Window
 {
     private const int WM_NCLBUTTONDOWN = 0x00A1;
@@ -28,14 +38,18 @@ public partial class PillWindow : Window
 
     private GlobalHotkeyManager? _hotkeys;
     private string _currentState = "collapsed";
+    private string? _preReviewState;
     private string _voiceMode = "live";
     private string? _activeReviewId;
     private double _anchorCenterX;
     private double _anchorTopY;
     private bool _anchored;
-    private bool _webReady;
-    private bool _uiLoaded;
+    private volatile bool _webReady;
+    private volatile bool _uiLoaded;
     private readonly Queue<string> _pendingScripts = new();
+    private string? _pendingAudioJson;
+    private int _audioDispatchScheduled;
+    private TaskCompletionSource<bool>? _reloadTcs;
 
     public bool IsWebViewReady => _uiLoaded;
     public int JsErrorCount { get; private set; }
@@ -67,6 +81,9 @@ public partial class PillWindow : Window
 
         Closed += (_, _) =>
         {
+            _webReady = false;
+            _uiLoaded = false;
+            Interlocked.Exchange(ref _reloadTcs, null)?.TrySetCanceled();
             _hotkeys?.Dispose();
         };
     }
@@ -122,12 +139,21 @@ public partial class PillWindow : Window
                 CoreWebView2HostResourceAccessKind.Allow);
 
             core.WebMessageReceived += OnWebMessageReceived;
+            core.NavigationStarting += (_, _) =>
+            {
+                _uiLoaded = false;
+            };
             core.NavigationCompleted += (_, args) =>
             {
                 if (!args.IsSuccess)
+                {
                     Console.Error.WriteLine($"[PillWindow] Navigation failed: {args.WebErrorStatus}");
+                    Interlocked.Exchange(ref _reloadTcs, null)?.TrySetResult(false);
+                }
                 else
+                {
                     Console.WriteLine("[PillWindow] Loaded https://opensky.local/index.html via WebView2CompositionControl");
+                }
             };
 
             _webReady = true;
@@ -153,6 +179,7 @@ public partial class PillWindow : Window
                 case "ui.ready":
                     _uiLoaded = true;
                     FlushPendingScripts();
+                    Interlocked.Exchange(ref _reloadTcs, null)?.TrySetResult(true);
                     break;
 
                 case "window.resize":
@@ -312,6 +339,87 @@ public partial class PillWindow : Window
         }
     }
 
+    /// <summary>
+    /// Lock-free, render-priority coalescing for 30-60 FPS ui.audio_level frames.
+    /// Keeps only the latest frame and schedules at most one DispatcherPriority.Render callback.
+    /// </summary>
+    public void PushAudioLevelJson(string json)
+    {
+        if (!_webReady || !_uiLoaded) return;
+        Interlocked.Exchange(ref _pendingAudioJson, json);
+        if (Interlocked.CompareExchange(ref _audioDispatchScheduled, 1, 0) == 0)
+        {
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Render, new Action(() =>
+            {
+                Interlocked.Exchange(ref _audioDispatchScheduled, 0);
+                var latest = Interlocked.Exchange(ref _pendingAudioJson, null);
+                if (latest is not null && _webReady && _uiLoaded && WebView.CoreWebView2 is not null)
+                {
+                    WebView.CoreWebView2.PostWebMessageAsJson(latest);
+                }
+            }));
+        }
+    }
+
+    public async Task<JsonElement> InspectUiAsync()
+    {
+        var op = Dispatcher.InvokeAsync(() =>
+        {
+            if (!_webReady || !_uiLoaded || WebView.CoreWebView2 is null)
+                throw new InvalidOperationException("WebView2 UI is not loaded.");
+            return WebView.CoreWebView2.ExecuteScriptAsync(
+                "window.__openskyInspect ? window.__openskyInspect() : { ok: false, error: 'missing_openskyInspect' }");
+        });
+        string raw = await (await op.Task.ConfigureAwait(false)).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(raw) ? "null" : raw);
+        return doc.RootElement.Clone();
+    }
+
+    public async Task<JsonElement> TestActionAsync(string action, JsonElement? paramsEl)
+    {
+        if (string.Equals(action, "reload", StringComparison.OrdinalIgnoreCase))
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var previous = Interlocked.Exchange(ref _reloadTcs, tcs);
+            previous?.TrySetCanceled();
+
+            try
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    if (!_webReady || WebView.CoreWebView2 is null)
+                        throw new InvalidOperationException("WebView2 is not initialized.");
+                    _uiLoaded = false;
+                    WebView.CoreWebView2.Reload();
+                }).Task.ConfigureAwait(false);
+
+                bool reloaded = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                return JsonSerializer.SerializeToElement(new { ok = reloaded, reloaded });
+            }
+            finally
+            {
+                Interlocked.CompareExchange(ref _reloadTcs, null, tcs);
+            }
+        }
+
+        string actionLiteral = JsonSerializer.Serialize(action);
+        string paramsLiteral = paramsEl is { ValueKind: not JsonValueKind.Undefined and not JsonValueKind.Null } p
+            ? p.GetRawText()
+            : "null";
+        string script =
+            $"window.__openskyTestAction ? window.__openskyTestAction({actionLiteral}, {paramsLiteral}) : {{ ok: false, error: 'missing_openskyTestAction' }}";
+
+        var op = Dispatcher.InvokeAsync(() =>
+        {
+            if (!_webReady || !_uiLoaded || WebView.CoreWebView2 is null)
+                throw new InvalidOperationException("WebView2 UI is not loaded.");
+            return WebView.CoreWebView2.ExecuteScriptAsync(script);
+        });
+        string raw = await (await op.Task.ConfigureAwait(false)).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(raw) ? "null" : raw);
+        return doc.RootElement.Clone();
+    }
+
     public void ToggleExpand()
     {
         if (!IsVisible) Show();
@@ -322,32 +430,30 @@ public partial class PillWindow : Window
 
     public void SetState(string state, string? statusText = null, string? gear = null)
     {
-        string normalized = state.Trim().ToLowerInvariant();
+        string normalized = string.IsNullOrWhiteSpace(state)
+            ? "idle"
+            : state.Trim().ToLowerInvariant();
         _currentState = normalized;
-        Dispatcher.Invoke(() => _hotkeys?.SetEscapeArmed(normalized is "busy" or "review_sheet" or "listening"));
+        Dispatcher.Invoke(() => _hotkeys?.SetEscapeArmed(
+            normalized is "busy" or "thinking" or "review_sheet" or "listening" or "speaking"));
 
-        if (normalized == "listening")
+        string uiState = normalized switch
         {
-            PushToUi("ui", "listening", null);
-            if (!string.IsNullOrEmpty(statusText))
-                PushToUi("ui", "partial", statusText);
-        }
-        else if (normalized == "busy")
+            "collapsed" => "idle",
+            "review_sheet" => "review",
+            "busy" => "thinking",
+            _ => normalized,
+        };
+
+        PushToUi("ui", "state", new
         {
-            string label = string.IsNullOrWhiteSpace(gear) ? (statusText ?? "Working…") : $"{gear} · {statusText ?? "Working…"}";
-            PushToUi("ui", "status", label);
-            PushToUi("ui", "busy", true);
-        }
-        else if (normalized == "idle" || normalized == "collapsed")
-        {
-            PushToUi("ui", "busy", false);
-            PushToUi("ui", "end", new { kind = "done", text = statusText ?? "" });
-        }
-        else if (normalized == "error")
-        {
-            PushToUi("ui", "busy", false);
-            PushToUi("ui", "status", statusText ?? "Error");
-        }
+            state = uiState,
+            status_text = statusText,
+            gear,
+        });
+
+        if (normalized == "listening" && !string.IsNullOrEmpty(statusText))
+            PushToUi("ui", "partial", statusText);
     }
 
     public void SetVoiceLevel(double rms, string? partialText = null, string? mode = null)
@@ -382,12 +488,20 @@ public partial class PillWindow : Window
 
     public void ShowReview(string reviewId, string summary, string? detail = null)
     {
+        if (_currentState != "review_sheet")
+            _preReviewState = _currentState == "collapsed" ? "idle" : _currentState;
         _activeReviewId = reviewId;
         _currentState = "review_sheet";
         Dispatcher.Invoke(() =>
         {
             _hotkeys?.SetEscapeArmed(true);
             Activate();
+        });
+        PushToUi("ui", "state", new
+        {
+            state = "review",
+            status_text = summary,
+            gear = (string?)null,
         });
         PushToUi("ui", "review", new
         {
@@ -413,6 +527,12 @@ public partial class PillWindow : Window
         _activeReviewId = null;
         PushToUi("ui", "review", null);
         if (_currentState == "review_sheet")
-            SetState("idle");
+        {
+            string restore = string.IsNullOrEmpty(_preReviewState) || _preReviewState == "review_sheet"
+                ? "idle"
+                : _preReviewState;
+            _preReviewState = null;
+            SetState(restore);
+        }
     }
 }

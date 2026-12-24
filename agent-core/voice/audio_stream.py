@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 import time
+from typing import Callable
 
 import numpy as np
 
@@ -87,14 +88,26 @@ class AudioStreamManager:
     BARGE_IN_CONSECUTIVE_FRAMES = 3
     ECHO_TAIL_S = 0.18
 
-    def __init__(self, *, echo_gate: bool = True, dsp_enabled: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        echo_gate: bool = True,
+        dsp_enabled: bool = True,
+        on_mic_pcm: Callable[[bytes, int], None] | None = None,
+        on_playback_pcm: Callable[[bytes | None, int], None] | None = None,
+    ) -> None:
         self.echo_gate = echo_gate
         self.dsp_enabled = dsp_enabled
+        self.on_mic_pcm = on_mic_pcm
+        self.on_playback_pcm = on_playback_pcm
         self.dsp = SpeechDsp()
 
         self._buf_lock = threading.Lock()
+        self._playback_cb_lock = threading.Lock()
         self._playback_buf = bytearray()
         self._last_playback_end_ts = 0.0
+        self._was_playing_block = False
+        self._playback_epoch = 0
         self._barge_in_hits = 0
 
         self._mic_stream = None
@@ -135,9 +148,18 @@ class AudioStreamManager:
         """Clear pending playback buffer immediately for barge-in (< 5 ms)."""
         t0 = time.perf_counter()
         with self._buf_lock:
+            was_active = self._was_playing_block or len(self._playback_buf) > 0
             self._playback_buf.clear()
             self._last_playback_end_ts = 0.0
+            self._was_playing_block = False
+            self._playback_epoch += 1
         self._barge_in_hits = 0
+        if was_active and self.on_playback_pcm is not None:
+            with self._playback_cb_lock:
+                try:
+                    self.on_playback_pcm(None, PLAYBACK_RATE)
+                except Exception:
+                    pass
         return (time.perf_counter() - t0) * 1000.0
 
     def process_mic_chunk(self, pcm_16k_int16: bytes) -> bytes:
@@ -206,27 +228,57 @@ class AudioStreamManager:
                 mono = self.dsp.process_float32(mono)
             pcm = (np.clip(mono, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
             filtered = self.filter_mic_chunk(pcm)
-            if filtered is not None and self._loop is not None:
-                def _push() -> None:
-                    if not self.uplink_queue.full():
-                        self.uplink_queue.put_nowait(filtered)
-                self._loop.call_soon_threadsafe(_push)
+            if filtered is not None:
+                if self.on_mic_pcm is not None and not (self.echo_gate and self.is_playing_audio):
+                    try:
+                        self.on_mic_pcm(filtered, MIC_RATE)
+                    except Exception:
+                        pass
+                if self._loop is not None:
+                    def _push() -> None:
+                        if not self.uplink_queue.full():
+                            self.uplink_queue.put_nowait(filtered)
+                    try:
+                        self._loop.call_soon_threadsafe(_push)
+                    except RuntimeError:
+                        pass
 
         def _spk_cb(outdata, frames, time_info, status) -> None:
             needed = frames * 2
+            played_chunk: bytes | None = None
+            drained = False
             with self._buf_lock:
+                epoch = self._playback_epoch
                 if len(self._playback_buf) >= needed:
                     chunk = bytes(self._playback_buf[:needed])
                     del self._playback_buf[:needed]
                     self._last_playback_end_ts = time.monotonic()
+                    self._was_playing_block = True
+                    played_chunk = chunk
                 elif len(self._playback_buf) > 0:
                     avail = len(self._playback_buf)
-                    chunk = bytes(self._playback_buf) + bytes(needed - avail)
+                    real_chunk = bytes(self._playback_buf)
+                    chunk = real_chunk + bytes(needed - avail)
                     self._playback_buf.clear()
                     self._last_playback_end_ts = time.monotonic()
+                    self._was_playing_block = True
+                    played_chunk = real_chunk
                 else:
                     chunk = bytes(needed)
+                    if self._was_playing_block:
+                        self._was_playing_block = False
+                        drained = True
             outdata[:] = np.frombuffer(chunk, dtype=np.int16).reshape(-1, 1)
+            if self.on_playback_pcm is not None and (played_chunk is not None or drained):
+                with self._playback_cb_lock:
+                    try:
+                        if played_chunk is not None:
+                            if epoch == self._playback_epoch:
+                                self.on_playback_pcm(played_chunk, PLAYBACK_RATE)
+                        elif drained:
+                            self.on_playback_pcm(None, PLAYBACK_RATE)
+                    except Exception:
+                        pass
 
         self._spk_stream = sd.OutputStream(
             samplerate=PLAYBACK_RATE,

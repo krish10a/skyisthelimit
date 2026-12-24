@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 from enum import IntEnum
@@ -9,9 +11,15 @@ from urllib.parse import urlparse
 from config import Config
 
 COMMIT_LABEL_RE = re.compile(
-    r"\b(send|submit|delete|remove|pay|buy|purchase|checkout|order|post|publish|transfer|confirm payment)\b",
+    r"\b(send|submit|delete|remove|pay|buy|purchase|checkout|order|post|publish|transfer|confirm payment|format|erase)\b",
     re.IGNORECASE,
 )
+
+
+def compute_approval_token(tool_name: str, args: dict[str, Any], state_id: str = "") -> str:
+    canonical = json.dumps(args or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    raw = f"{tool_name}|{canonical}|{state_id}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 # Tier 3 hard-blocked destructive shell patterns (never execute even with confirmation).
 DESTRUCTIVE_SHELL_RE = re.compile(
@@ -49,6 +57,22 @@ class Guardrails:
 
     def __init__(self, config: Config) -> None:
         self.config = config
+        self._approved_tokens: set[str] = set()
+
+    def issue_approval_token(self, tool_name: str, args: dict[str, Any], state_id: str = "") -> str:
+        tok = compute_approval_token(tool_name, args, state_id)
+        self._approved_tokens.add(tok)
+        return tok
+
+    def consume_approval_token(self, token: str, tool_name: str, args: dict[str, Any], state_id: str = "") -> bool:
+        expected = compute_approval_token(tool_name, args, state_id)
+        if token != expected or token not in self._approved_tokens:
+            return False
+        self._approved_tokens.discard(token)
+        return True
+
+    def is_destructive_label(self, label: str) -> bool:
+        return bool(label and COMMIT_LABEL_RE.search(label))
 
     def _extract_host(self, url: str) -> str:
         if not url:

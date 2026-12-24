@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 import websockets
 from websockets.asyncio.client import ClientConnection
+from websockets.exceptions import WebSocketException
 
 from telemetry import current_trace_id
 
@@ -32,6 +33,7 @@ class WinDriverClient:
         self.timeout_s = timeout_s
         self.on_event = on_event
         self._ws: ClientConnection | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._closing = False
@@ -43,6 +45,7 @@ class WinDriverClient:
 
     async def connect(self, timeout_s: float = 5.0) -> None:
         self._closing = False
+        self._loop = asyncio.get_running_loop()
         self._ws = await asyncio.wait_for(
             websockets.connect(self.url, max_size=8 * 1024 * 1024),
             timeout=timeout_s,
@@ -123,6 +126,54 @@ class WinDriverClient:
             raise RpcError(f"{method}: {err}")
 
         return resp.get("result")
+
+    @staticmethod
+    def _swallow_notify_exc(task: asyncio.Task[Any]) -> None:
+        if task.cancelled():
+            return
+        try:
+            exc = task.exception()
+        except Exception:
+            return
+        if exc is not None and not isinstance(exc, (ConnectionError, WebSocketException)):
+            # Non-blocking fire-and-forget notifications never spam logs on transport errors.
+            return
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Cross-thread-safe, non-blocking fire-and-forget JSON-RPC notification (zero logging)."""
+        if self._closing or not self.is_connected:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        payload = json.dumps({"method": method, "params": params or {}})
+
+        def _schedule() -> None:
+            if self._closing or not self.is_connected or self._ws is None:
+                return
+            try:
+                task = asyncio.create_task(self._ws.send(payload))
+                task.add_done_callback(self._swallow_notify_exc)
+            except RuntimeError:
+                pass
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if running is loop:
+            _schedule()
+        else:
+            try:
+                loop.call_soon_threadsafe(_schedule)
+            except RuntimeError:
+                pass
+
+    def ui_audio_level(self, frame: dict[str, Any]) -> None:
+        """Send high-frequency ui.audio_level frame without logging or awaiting."""
+        self.notify("ui.audio_level", frame)
 
     async def close(self) -> None:
         self._closing = True

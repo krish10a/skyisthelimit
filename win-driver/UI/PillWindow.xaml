@@ -14,7 +14,14 @@
         UseLayoutRounding="False"
         SnapsToDevicePixels="False">
 
-  <!-- Composition host enables true per-pixel alpha transparency with zero HwndHost airspace artifacts -->
+  <!--
+    Composition host (AllowsTransparency="True", Background="Transparent") enables true per-pixel alpha
+    transparency with zero HwndHost airspace artifacts.
+    Pure CSS/SVG frosted glassmorphism is rendered inside WebView2 rather than Win32 DWM backdrop
+    (DwmEnableBlurBehindWindow / DWMWA_SYSTEMBACKDROP_TYPE / DWMWA_WINDOW_CORNER_PREFERENCE) because DWM
+    acrylic/mica ignores CSS border-radius and creates rectangular blur-box artifacts, black resize
+    flashes during RepositionToAnchor transitions, and broken click-through margins.
+  -->
   <Grid Background="Transparent">
     <wpf:WebView2CompositionControl x:Name="WebView"
                                       UseLayoutRounding="False"

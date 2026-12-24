@@ -101,19 +101,31 @@ public sealed class SystemControls
 
         void ReadOnSta()
         {
-            try
+            int delayMs = 15;
+            Exception? lastEx = null;
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                string raw = System.Windows.Clipboard.ContainsText()
-                    ? System.Windows.Clipboard.GetText()
-                    : string.Empty;
-                bool truncated = raw.Length > safeMax;
-                string text = truncated ? raw[..safeMax] : raw;
-                tcs.SetResult(new { ok = true, redacted = false, text, truncated, length = raw.Length });
+                try
+                {
+                    string raw = System.Windows.Clipboard.ContainsText()
+                        ? System.Windows.Clipboard.GetText()
+                        : string.Empty;
+                    bool truncated = raw.Length > safeMax;
+                    string text = truncated ? raw[..safeMax] : raw;
+                    tcs.SetResult(new { ok = true, redacted = false, text, truncated, length = raw.Length, attempts = attempt + 1 });
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    if (attempt < 4)
+                    {
+                        Thread.Sleep(delayMs);
+                        delayMs = Math.Min(120, delayMs * 2);
+                    }
+                }
             }
-            catch (Exception ex)
-            {
-                tcs.SetResult(new { ok = false, redacted = false, error = ex.Message, text = "", truncated = false });
-            }
+            tcs.SetResult(new { ok = false, redacted = false, error = lastEx?.Message ?? "CLIPBOARD_LOCKED", text = "", truncated = false });
         }
 
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
@@ -131,15 +143,27 @@ public sealed class SystemControls
 
         void WriteOnSta()
         {
-            try
+            int delayMs = 15;
+            Exception? lastEx = null;
+            for (int attempt = 0; attempt < 5; attempt++)
             {
-                System.Windows.Clipboard.SetText(text ?? string.Empty);
-                tcs.SetResult(new { ok = true, length = (text ?? string.Empty).Length });
+                try
+                {
+                    System.Windows.Clipboard.SetText(text ?? string.Empty);
+                    tcs.SetResult(new { ok = true, length = (text ?? string.Empty).Length, attempts = attempt + 1 });
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                    if (attempt < 4)
+                    {
+                        Thread.Sleep(delayMs);
+                        delayMs = Math.Min(120, delayMs * 2);
+                    }
+                }
             }
-            catch (Exception ex)
-            {
-                tcs.SetResult(new { ok = false, error = ex.Message });
-            }
+            tcs.SetResult(new { ok = false, error = lastEx?.Message ?? "CLIPBOARD_LOCKED" });
         }
 
         var dispatcher = System.Windows.Application.Current?.Dispatcher;

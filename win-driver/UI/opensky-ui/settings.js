@@ -24,7 +24,7 @@ const attempt = (fn) => async (value) => {
 };
 const quietly = (fn) => (value) => attempt(fn)(value).catch(() => {});
 const languageName = (id) => {
-  const entry = prefs.languages.find((l) => l.id === id);
+  const entry = (prefs?.languages || []).find((l) => l.id === id);
   return entry?.native || entry?.label || tr("Automatic");
 };
 const askNames = {
@@ -33,7 +33,7 @@ const askNames = {
   never: "Never asks",
 };
 function accessRows() {
-  const { input, screen, mic } = prefs.permissions;
+  const { input, screen, mic } = prefs?.permissions || {};
   const fix = (action) => () =>
     prefs.platform === "darwin" && action !== "mic"
       ? sky.invoke("openSetup", "access").catch(fail)
@@ -102,7 +102,7 @@ function aiStatus() {
   if (id === "chatgpt") return tr("Signed in");
   if (["here", "ollama", "studio", "minicpm"].includes(id))
     return tr("On {computer}", { computer: here() });
-  const saved = prefs.credentials[id];
+  const saved = (prefs?.credentials || {})[id];
   if (id === "custom") return prefs.customBaseUrl;
   return saved?.env
     ? tr("Key from {variable}", { variable: saved.env })
@@ -144,11 +144,67 @@ const connect = (connection, model) =>
 const section = (name, title, detail, props) =>
   opens(title, detail, () => go(name), { ...props, "data-page": name });
 
+function glassSliderRow({
+  id,
+  title,
+  detail,
+  min,
+  max,
+  step,
+  value,
+  format,
+  cssVar,
+  settingKey,
+}) {
+  const readout = h("span.ws-range-val", null, format(value));
+  const slider = h("input.ws-range", {
+    id,
+    type: "range",
+    min: String(min),
+    max: String(max),
+    step: String(step),
+    value: String(value),
+    "aria-label": title,
+  });
+  slider.value = String(value);
+  slider.oninput = () => {
+    const num = Number(slider.value);
+    const nextVal =
+      settingKey === "glassBlur" ? Math.round(num) : Number(num.toFixed(2));
+    readout.textContent = format(nextVal);
+    document.documentElement.style.setProperty(
+      cssVar,
+      settingKey === "glassBlur" ? `${nextVal}px` : nextVal.toFixed(2),
+    );
+    if (prefs && typeof prefs === "object") {
+      prefs[settingKey] = nextVal;
+    }
+  };
+  slider.onchange = () => {
+    const num = Number(slider.value);
+    const nextVal =
+      settingKey === "glassBlur" ? Math.round(num) : Number(num.toFixed(2));
+    attempt(async (v) => {
+      const next = await sky.invoke("set", settingKey, v);
+      applyPrefs(next, { skipDraw: true });
+    })(nextVal).catch(() => {});
+  };
+  return h(
+    ".ln",
+    null,
+    words(title, detail),
+    h("span.r.ws-slider-row", null, slider, readout),
+  );
+}
+
 const pages = {
   main() {
     const off = accessRows().some((r) => r.off);
     const places =
       prefs.platform === "darwin" ? ["Menu bar", "Dock"] : ["Tray", "Taskbar"];
+    const shortcutKeys = Array.isArray(prefs?.shortcutKeys)
+      ? prefs.shortcutKeys
+      : [];
     return [
       section("ai", tr("Your AI"), aiLine()),
       section(
@@ -172,8 +228,8 @@ const pages = {
       section(
         "shortcut",
         tr("Shortcut"),
-        prefs.shortcutKeys.join(" ") || tr("Not set"),
-        { warn: !prefs.shortcutKeys.length && !prefs.shortcutFixed },
+        shortcutKeys.join(" ") || tr("Not set"),
+        { warn: !shortcutKeys.length && !prefs.shortcutFixed },
       ),
       prefs.platform !== "linux" &&
         row(
@@ -190,6 +246,51 @@ const pages = {
             attempt((value) => set("show", value)),
           ),
         ),
+      h(".lab", null, tr("Glass Appearance")),
+      row(
+        tr("Glass Theme"),
+        "",
+        segments(
+          tr("Glass Theme"),
+          [
+            ["frosted-dark", tr("Dark")],
+            ["crystal-light", tr("Crystal")],
+            ["midnight-prism", tr("Prism")],
+          ],
+          prefs?.glassPreset || "frosted-dark",
+          attempt((value) => set("glassPreset", value)),
+        ),
+      ),
+      glassSliderRow({
+        id: "ws-glass-opacity",
+        title: tr("Glass Opacity"),
+        detail: "",
+        min: 0.30,
+        max: 0.85,
+        step: 0.02,
+        value: Number(prefs?.glassOpacity ?? 0.56),
+        format: (v) => `${Math.round(v * 100)}%`,
+        cssVar: "--glass-opacity",
+        settingKey: "glassOpacity",
+      }),
+      glassSliderRow({
+        id: "ws-glass-blur",
+        title: tr("Frost Blur"),
+        detail: "",
+        min: 8,
+        max: 36,
+        step: 2,
+        value: Number(prefs?.glassBlur ?? 24),
+        format: (v) => `${Math.round(v)}px`,
+        cssVar: "--glass-blur",
+        settingKey: "glassBlur",
+      }),
+      toggles(
+        tr("Wave Glass Glow"),
+        tr("Luminous frosted wave halo"),
+        prefs?.waveGlow !== false,
+        attempt((on) => set("waveGlow", on)),
+      ),
       prefs.startAtLoginAvailable &&
         toggles(
           tr("Open at login"),
@@ -360,9 +461,10 @@ const pages = {
     ];
   },
   language() {
+    const languages = Array.isArray(prefs?.languages) ? prefs.languages : [];
     const find = h("input.find", {
       placeholder: tr("Search {count} languages", {
-        count: prefs.languages.length,
+        count: languages.length,
       }),
       "aria-label": tr("Search languages"),
     });
@@ -374,7 +476,7 @@ const pages = {
         detail: tr("Switches as you do"),
         badge: tr("Suggested"),
       },
-      ...prefs.languages.map((l) => ({
+      ...languages.map((l) => ({
         value: l.id,
         title: l.native || l.label,
         detail:
@@ -465,7 +567,7 @@ const pages = {
     return [...accessRows().map((r) => r.node), note, two(test)];
   },
   shortcut() {
-    if (prefs.shortcutFixed)
+    if (prefs?.shortcutFixed)
       return [
         tip(
           tr(
@@ -474,7 +576,7 @@ const pages = {
         ),
       ];
     return [
-      caps(prefs.shortcutKeys),
+      caps(Array.isArray(prefs?.shortcutKeys) ? prefs.shortcutKeys : []),
       tip(tr("Opens and hides Opensky from any app.")),
       two(btn("sec", tr("Change"), () => recordShortcut())),
     ];
@@ -528,7 +630,9 @@ const pages = {
     ];
   },
   commands() {
-    const own = prefs.languages.find((l) => l.id === prefs.language)?.examples;
+    const own = (prefs?.languages || []).find(
+      (l) => l.id === prefs?.language,
+    )?.examples;
     return [
       h(
         ".cmds",
@@ -559,7 +663,7 @@ const pages = {
       maxlength: 3000,
       dir: "auto",
     });
-    area.value = prefs.preferences;
+    area.value = prefs?.preferences ?? "";
     return [
       area,
       tip(
@@ -674,7 +778,13 @@ async function onShortcutKey(event) {
     two(
       btn(
         "sec",
-        tr("Keep {keys}", { keys: prefs.shortcutKeys.join(" ") }),
+        tr("Keep {keys}", {
+          keys:
+            (Array.isArray(prefs?.shortcutKeys)
+              ? prefs.shortcutKeys
+              : []
+            ).join(" ") || tr("Not set"),
+        }),
         () => go("shortcut"),
       ),
       btn("pri", tr("Try again"), () => recordShortcut()),
@@ -772,11 +882,15 @@ function settingsBack() {
 }
 // Draw the open page again when something changed, but keep the place, what
 // is being typed and the focused control.
-function applyPrefs(next) {
-  prefs = next;
-  input.lang = prefs.language === "auto" ? "" : prefs.language;
+function applyPrefs(next, opts = {}) {
+  prefs = next || {};
+  input.lang = prefs.language === "auto" ? "" : prefs.language || "";
+  if (window.__openskyBridgeInternal?.applyGlassTokens) {
+    window.__openskyBridgeInternal.applyGlassTokens(prefs);
+  }
   refresh();
   if (
+    opts?.skipDraw ||
     !page ||
     recording ||
     ["instructions", "models", "language"].includes(page)
@@ -791,6 +905,12 @@ function applyPrefs(next) {
   list()[at]?.focus({ preventScroll: true });
 }
 
+window.__openskySettings = {
+  getPage: () => page,
+  open: openSettings,
+  close: closeSettings,
+};
+
 $("gear").onclick = () =>
   $("settings").hidden ? openSettings() : closeSettings();
 // Clicking anywhere else closes Settings, in the bar or in another app. Not
@@ -799,7 +919,7 @@ $("gear").onclick = () =>
 function leaveSettings() {
   if ($("settings").hidden || recording) return;
   const area = $("settings").querySelector("textarea");
-  if (area && area.value !== prefs.preferences) return;
+  if (area && area.value !== (prefs?.preferences ?? "")) return;
   if (page === "access" && accessRows().some((r) => r.off)) return;
   closeSettings();
 }

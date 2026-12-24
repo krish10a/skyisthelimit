@@ -46,6 +46,7 @@ class LocalVoicePipeline:
         num_threads: int = 4,
         on_level: Callable[[float, str | None], None] | None = None,
         on_utterance: Callable[[UtteranceResult], None] | None = None,
+        on_pcm_frame: Callable[[np.ndarray, int], None] | None = None,
     ) -> None:
         self.models_dir = models_dir or (
             Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "WinSkydive" / "models"
@@ -54,6 +55,7 @@ class LocalVoicePipeline:
         self.num_threads = num_threads
         self.on_level = on_level
         self.on_utterance = on_utterance
+        self.on_pcm_frame = on_pcm_frame
 
         self._vad = None
         self._recognizer = None
@@ -175,6 +177,12 @@ class LocalVoicePipeline:
         audio = np.asarray(samples, dtype=np.float32).reshape(-1)
         if audio.size == 0:
             return []
+
+        if self.on_pcm_frame is not None:
+            try:
+                self.on_pcm_frame(audio, SAMPLE_RATE)
+            except Exception:
+                pass
 
         rms = compute_rms(audio)
         self._emit_level(rms, self._spec_text if self._spec_text else None)

@@ -176,7 +176,8 @@ public sealed class WsServer : IDisposable
 
                 var raw = Encoding.UTF8.GetString(ms.ToArray());
                 var response = await DispatchAsync(raw).ConfigureAwait(false);
-                await SendJsonAsync(ws, response, ct).ConfigureAwait(false);
+                if (response is not null)
+                    await SendJsonAsync(ws, response, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) { }
@@ -197,7 +198,7 @@ public sealed class WsServer : IDisposable
         }
     }
 
-    private async Task<RpcResponse> DispatchAsync(string raw)
+    private async Task<RpcResponse?> DispatchAsync(string raw)
     {
         RpcRequest? req;
         try
@@ -209,6 +210,16 @@ public sealed class WsServer : IDisposable
         catch (Exception ex)
         {
             return RpcResponse.Fail(string.Empty, $"INVALID_JSON: {ex.Message}");
+        }
+
+        // Fast path for 30-60 FPS audio metering: bypass Stopwatch, CurrentTraceId, DriverLogger, and trace.jsonl.
+        if (req.Method == "ui.audio_level")
+        {
+            string json = BuildAudioLevelJson(req.Params);
+            _pill?.PushAudioLevelJson(json);
+            return string.IsNullOrEmpty(req.Id)
+                ? null
+                : RpcResponse.Success(req.Id, new { ok = true });
         }
 
         DriverLogger.CurrentTraceId.Value = string.IsNullOrWhiteSpace(req.TraceId) ? "sys" : req.TraceId;
@@ -250,6 +261,8 @@ public sealed class WsServer : IDisposable
                 "ui.set_state" => HandleUiSetState(req.Params),
                 "ui.show_review" => HandleUiShowReview(req.Params),
                 "ui.hide_review" => HandleUiHideReview(req.Params),
+                "ui.inspect" => await HandleUiInspectAsync().ConfigureAwait(false),
+                "ui.test_action" => await HandleUiTestActionAsync(req.Params).ConfigureAwait(false),
 
                 // Milestone 3: WinRT OCR (Rung 2.5)
                 "ocr.scan" => await HandleOcrScanAsync(req.Params).ConfigureAwait(false),
@@ -266,7 +279,16 @@ public sealed class WsServer : IDisposable
                 // Milestone 3: Multi-Monitor Click-Through Overlay
                 "overlay.show_target" => HandleOverlayShowTarget(req.Params),
                 "overlay.show_badges" => HandleOverlayShowBadges(req.Params),
+                "overlay.annotate" => HandleOverlayAnnotate(req.Params),
+                "overlay.edge_glow" => HandleOverlayEdgeGlow(req.Params),
+                "overlay.show_review_pointer" => HandleOverlayShowReviewPointer(req.Params),
                 "overlay.clear" => HandleOverlayClear(),
+
+                // v3.0.0: State ID Freshness, Frame-Settle, Summon Context, Grace Window
+                "state.get" => new { state_id = StateId.Compute(_windows), foreground = _windows.GetForeground() },
+                "capture.wait_settled" => await HandleCaptureWaitSettledAsync(req.Params).ConfigureAwait(false),
+                "context.summon_snapshot" => HandleContextSummonSnapshot(),
+                "input.set_grace_window" => HandleInputSetGraceWindow(req.Params),
 
                 // Milestone 4: Change-Gated Screen Streamer + Voice Waveform + Settings
                 "screen.start_stream" => HandleScreenStartStream(req.Params),
@@ -411,6 +433,50 @@ public sealed class WsServer : IDisposable
         return new { hidden = true };
     }
 
+    private async Task<JsonElement> HandleUiInspectAsync()
+    {
+        if (_pill is null)
+            throw new InvalidOperationException("UI window is not attached (headless mode).");
+        return await _pill.InspectUiAsync().ConfigureAwait(false);
+    }
+
+    private async Task<JsonElement> HandleUiTestActionAsync(JsonElement? p)
+    {
+        if (_pill is null)
+            throw new InvalidOperationException("UI window is not attached (headless mode).");
+        string action = GetStringParam(p, "action")
+            ?? throw new ArgumentException("Missing required param: action");
+        JsonElement? actionParams = null;
+        if (p is { ValueKind: JsonValueKind.Object } obj &&
+            obj.TryGetProperty("params", out var paramsEl) &&
+            paramsEl.ValueKind is not JsonValueKind.Null and not JsonValueKind.Undefined)
+        {
+            actionParams = paramsEl;
+        }
+        return await _pill.TestActionAsync(action, actionParams).ConfigureAwait(false);
+    }
+
+    private static string BuildAudioLevelJson(JsonElement? p)
+    {
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>(256);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("type", "ui.audio_level");
+            if (p is { ValueKind: JsonValueKind.Object } obj)
+            {
+                foreach (var prop in obj.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, "type", StringComparison.Ordinal))
+                        continue;
+                    prop.WriteTo(writer);
+                }
+            }
+            writer.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(buffer.WrittenSpan);
+    }
+
     private async Task<OcrScanResult> HandleOcrScanAsync(JsonElement? p)
     {
         long? hwnd = GetLongParam(p, "hwnd");
@@ -535,6 +601,75 @@ public sealed class WsServer : IDisposable
         if (_overlay is null) return new { ok = true, headless = true };
         _overlay.ClearOverlay();
         return new { ok = true, headless = false };
+    }
+
+    private object HandleOverlayAnnotate(JsonElement? p)
+    {
+        if (_overlay is null) return new { ok = true, headless = true, count = 0 };
+        if (p is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty("annotations", out var arr))
+        {
+            _overlay.Annotate(arr);
+            return new { ok = true, count = arr.ValueKind == JsonValueKind.Array ? arr.GetArrayLength() : 0 };
+        }
+        return new { ok = true, count = 0 };
+    }
+
+    private object HandleOverlayEdgeGlow(JsonElement? p)
+    {
+        bool active = GetBoolParam(p, "active") ?? false;
+        _overlay?.SetEdgeGlow(active);
+        return new { ok = true, active };
+    }
+
+    private object HandleOverlayShowReviewPointer(JsonElement? p)
+    {
+        int x = GetIntParam(p, "x") ?? 0;
+        int y = GetIntParam(p, "y") ?? 0;
+        string? label = GetStringParam(p, "label");
+        _overlay?.ShowReviewPointer(x, y, label);
+        return new { ok = true, shown = _overlay is not null, x, y };
+    }
+
+    private async Task<object> HandleCaptureWaitSettledAsync(JsonElement? p)
+    {
+        int timeoutMs = GetIntParam(p, "timeout_ms") ?? 1800;
+        int sampleMs = GetIntParam(p, "sample_ms") ?? 80;
+        int stableFrames = GetIntParam(p, "stable_frames") ?? 2;
+        int quietMs = Math.Max(100, sampleMs * stableFrames);
+        var res = await _dxgi.WaitSettleAsync(timeoutMs, quietMs, minChange: false).ConfigureAwait(false);
+        return new
+        {
+            settled = true,
+            changed = res.Changed,
+            frames_seen = res.FramesSeen,
+            elapsed_ms = res.ElapsedMs,
+            backend = res.Backend,
+            state_id = StateId.Compute(_windows),
+        };
+    }
+
+    private object HandleContextSummonSnapshot()
+    {
+        var fg = _windows.GetForeground();
+        string sid = StateId.Compute(_windows);
+        bool blocked = PrivacyGuard.IsBlocked(fg?.Process, fg?.Title);
+        return new
+        {
+            ok = true,
+            hwnd = fg?.Hwnd ?? 0,
+            process = fg?.Process ?? "",
+            title = fg?.Title ?? "",
+            state_id = sid,
+            redacted = blocked,
+            selected_text = blocked ? null : "",
+        };
+    }
+
+    private object HandleInputSetGraceWindow(JsonElement? p)
+    {
+        int ms = GetIntParam(p, "duration_ms") ?? 1000;
+        _input.SetGraceWindow(ms);
+        return new { ok = true, duration_ms = ms };
     }
 
     private object HandleScreenStartStream(JsonElement? p)

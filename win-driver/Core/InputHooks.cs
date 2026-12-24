@@ -156,12 +156,18 @@ public sealed class InputHooks : IDisposable
     private int _anchorX;
     private int _anchorY;
     private long _lastEscTickMs;
+    private long _graceUntilTickMs;
     private bool _anchorInitialized;
 
     public event Action<string>? UserInterrupted;
     public event Action<string>? UserAborted;
 
     public bool IsWatchMode => _watchMode;
+
+    public void SetGraceWindow(int durationMs = 1000)
+    {
+        _graceUntilTickMs = Environment.TickCount64 + Math.Clamp(durationMs, 0, 5000);
+    }
 
     public InputHooks()
     {
@@ -209,6 +215,8 @@ public sealed class InputHooks : IDisposable
     {
         if (nCode >= 0 && _watchMode && wParam == (IntPtr)WM_MOUSEMOVE)
         {
+            if (Environment.TickCount64 < _graceUntilTickMs)
+                return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
             var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
             if (info.dwExtraInfo != (IntPtr)AGENT_INPUT_TAG)
             {

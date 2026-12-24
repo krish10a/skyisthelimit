@@ -6,15 +6,19 @@ import base64
 import ctypes
 import logging
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
+from audio_meter import AudioMeter
 from brain.grounder import VisionGrounder
 from brain.live_session import LiveSessionManager
 from brain.planner_sm import PlannerStateMachine
@@ -64,13 +68,22 @@ class AgentHub:
         self._last_activity_ts: float = time.monotonic()
         self._idle_watch_task: asyncio.Task[None] | None = None
         self.standby_mode: bool = False
+        self._mic_meter = AudioMeter(min_interval_ms=28.0)
+        self._tts_meter = AudioMeter(min_interval_ms=28.0)
+        self._tts_ui_lock = threading.Lock()
+        self._tts_speaking_ui = False
 
-        self.audio = AudioStreamManager(echo_gate=self.echo_gate)
+        self.audio = AudioStreamManager(
+            echo_gate=self.echo_gate,
+            on_mic_pcm=self._on_live_mic_pcm,
+            on_playback_pcm=self._on_playback_pcm,
+        )
         self.wake_ack = WakeAckPlayer()
         self.local_voice = LocalVoicePipeline(
             preset=config.voice_stt_preset,
             on_level=self._on_voice_level_sync,
             on_utterance=self._on_local_utterance_sync,
+            on_pcm_frame=self._on_local_pcm_frame,
         )
         self.wake_engine = WakeWordEngine(
             self.local_voice,
@@ -134,6 +147,92 @@ class AgentHub:
 
     def _touch_activity(self) -> None:
         self._last_activity_ts = time.monotonic()
+
+    def _flush_mic_meter_idle(self) -> None:
+        end_frame = self._mic_meter.flush_idle(source="idle")
+        if end_frame is not None and self.windriver.is_connected:
+            self.windriver.ui_audio_level(end_frame)
+
+    def _on_live_mic_pcm(self, pcm_bytes: bytes, sample_rate: int) -> None:
+        if self.standby_mode or not self.windriver.is_connected:
+            return
+        frame = self._mic_meter.process(pcm_bytes, sample_rate=sample_rate, source="mic", pcm_dtype="int16")
+        if frame is not None:
+            self.windriver.ui_audio_level(frame)
+
+    def _on_local_pcm_frame(self, samples: np.ndarray, sample_rate: int) -> None:
+        if self.standby_mode or not self.windriver.is_connected:
+            return
+        frame = self._mic_meter.process(samples, sample_rate=sample_rate, source="mic", pcm_dtype="float32")
+        if frame is not None:
+            self.windriver.ui_audio_level(frame)
+
+    def _schedule_tts_ui_state(self, *, speaking: bool) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed() or not self.windriver.is_connected:
+            return
+
+        def _apply() -> None:
+            if self.shutdown_event.is_set() or not self.windriver.is_connected:
+                return
+            if speaking:
+                asyncio.create_task(
+                    self._safe_ui_state(
+                        "speaking",
+                        "Speaking…",
+                        "Live" if self._live_streaming else None,
+                    )
+                )
+            else:
+                if self._active_task is not None and not self._active_task.done():
+                    return
+                if self.standby_mode:
+                    asyncio.create_task(self._safe_ui_state("wake_standby", "Say 'Hey Sky'", None))
+                elif self._live_streaming:
+                    asyncio.create_task(self._safe_ui_state("listening", "Live…", "Live"))
+                elif self.local_voice.is_listening:
+                    asyncio.create_task(self._safe_ui_state("listening", "", "Local"))
+                else:
+                    asyncio.create_task(self._safe_ui_state("idle", None, None))
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+
+        if running is loop:
+            _apply()
+        else:
+            try:
+                loop.call_soon_threadsafe(_apply)
+            except RuntimeError:
+                pass
+
+    def _on_playback_pcm(self, pcm_bytes: bytes | None, sample_rate: int) -> None:
+        if pcm_bytes is None:
+            frame = self._tts_meter.flush_idle(source="idle")
+            if frame is not None and self.windriver.is_connected:
+                self.windriver.ui_audio_level(frame)
+            should_transition = False
+            with self._tts_ui_lock:
+                if self._tts_speaking_ui:
+                    self._tts_speaking_ui = False
+                    should_transition = True
+            if should_transition:
+                self._schedule_tts_ui_state(speaking=False)
+            return
+
+        should_transition = False
+        with self._tts_ui_lock:
+            if not self._tts_speaking_ui:
+                self._tts_speaking_ui = True
+                should_transition = True
+        if should_transition:
+            self._schedule_tts_ui_state(speaking=True)
+
+        frame = self._tts_meter.process(pcm_bytes, sample_rate=sample_rate, source="tts", pcm_dtype="int16")
+        if frame is not None and self.windriver.is_connected:
+            self.windriver.ui_audio_level(frame)
 
     async def _push_live_frame_bytes(self, jpeg_bytes: bytes) -> None:
         if self.live.is_live_active and jpeg_bytes:
@@ -214,12 +313,13 @@ class AgentHub:
                 pass
             await self.live.close()
         self.standby_mode = True
+        self._flush_mic_meter_idle()
         if self.config.wake_word_enabled:
             try:
                 self.wake_engine.start()
             except Exception as exc:
                 logger.warning("Wake engine could not start: %s", exc)
-        await self._safe_ui_state("idle", "Say 'Hey Sky'", None)
+        await self._safe_ui_state("wake_standby", "Say 'Hey Sky'", None)
         await self._push_status()
 
     async def start_live_mode(self) -> None:
@@ -228,6 +328,7 @@ class AgentHub:
             return
         self.standby_mode = False
         self.wake_engine.stop()
+        self._mic_meter.reset()
         self._live_streaming = True
         self._touch_activity()
         self.audio.set_muted(False)
@@ -271,6 +372,7 @@ class AgentHub:
         logger.info("Local STT utterance: %r (decode_ms=%.1f, spec=%s)", utt.text, utt.decode_ms, utt.used_speculative)
         if self._loop and utt.text.strip():
             self._loop.call_soon_threadsafe(self.local_voice.stop_mic)
+            self._loop.call_soon_threadsafe(self._flush_mic_meter_idle)
             self._loop.call_soon_threadsafe(self.submit_command_background, utt.text.strip())
 
     def _on_windriver_event(self, event: str, data: dict[str, Any]) -> None:
@@ -310,6 +412,8 @@ class AgentHub:
             reason = str(data.get("reason") or "user_input")
             logger.warning("User interrupt received (%s)", reason)
             self.abort_event.set()
+            with self._tts_ui_lock:
+                self._tts_speaking_ui = False
             self.audio.flush_playback()
             for rid, fut in list(self._review_futures.items()):
                 self._review_futures.pop(rid, None)
@@ -326,6 +430,8 @@ class AgentHub:
             source = str(data.get("source") or "unknown")
             logger.warning("Abort received from %s", source)
             self.abort_event.set()
+            with self._tts_ui_lock:
+                self._tts_speaking_ui = False
             self.audio.flush_playback()
             for rid, fut in list(self._review_futures.items()):
                 self._review_futures.pop(rid, None)
@@ -368,9 +474,12 @@ class AgentHub:
             await self.start_live_mode()
         else:
             try:
+                self.standby_mode = False
+                self.wake_engine.stop()
                 if not self.local_voice.is_ready:
-                    await self._safe_ui_state("busy", "Loading CPU voice model…", "Voice")
+                    await self._safe_ui_state("thinking", "Loading CPU voice model…", "Voice")
                     await asyncio.to_thread(self.local_voice.load_models)
+                self._mic_meter.reset()
                 self.local_voice.start_mic()
                 await self._safe_ui_state("listening", "", "Local")
                 await self._push_status()
@@ -380,6 +489,9 @@ class AgentHub:
 
     async def stop_voice(self) -> None:
         self.local_voice.stop_mic()
+        self._flush_mic_meter_idle()
+        with self._tts_ui_lock:
+            self._tts_speaking_ui = False
         if self._live_streaming:
             self._live_streaming = False
             self.audio.stop()
@@ -415,7 +527,7 @@ class AgentHub:
             pass
 
     async def _on_planner_progress(self, status_text: str) -> None:
-        await self._safe_ui_state("busy", status_text, "Gear 2")
+        await self._safe_ui_state("thinking", status_text, "Gear 2")
 
     async def _safe_ui_state(self, state: str, status_text: str | None = None, gear: str | None = None) -> None:
         if not self.windriver.is_connected:
@@ -480,7 +592,7 @@ class AgentHub:
 
             local = self.router.route(user_text)
             if local is not None:
-                await self._safe_ui_state("busy", local.description, "Gear 0")
+                await self._safe_ui_state("thinking", local.description, "Gear 0")
                 res = await self.tool_executor.execute(local.tool, local.args)
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 print(f"[Gear 0 Local | {local.tool} | {elapsed_ms:.0f} ms] ok={res.get('ok')}")
@@ -513,7 +625,7 @@ class AgentHub:
                 return
 
             try:
-                await self._safe_ui_state("busy", user_text[:48], "Gear 1")
+                await self._safe_ui_state("thinking", user_text[:48], "Gear 1")
                 print(f"[Gear 1 {self.config.gemini_live_model}] ", end="", flush=True)
                 await self.live.run_turn(user_text)
                 elapsed_ms = (time.perf_counter() - t0) * 1000
