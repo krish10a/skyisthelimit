@@ -1,5 +1,5 @@
 /* ==========================================================================
-   WinSkydive Pure Liquid Frosted Glassmorphism Skin (v2.5.0)
+   Sky is the Limit Pure Liquid Frosted Glassmorphism Skin (v3.3.2)
    Pure CSS custom properties & surface overrides ONLY.
    Sky is the Limit layout geometry, spacing, radii, and cubic-bezier(0.2, 0.8, 0.2, 1)
    motion curves remain 100% untouched.
@@ -161,7 +161,7 @@
   --wave-glow: rgba(129, 140, 248, 0.56);
 }
 
-/* Layered Frosted Glass Surface (inset-only shadows avoid 240x42 window edge clipping) */
+/* Layered Frosted Glass Surface (inset-only shadows avoid 340x42 window edge clipping) */
 #bar.surface {
   position: relative;
   background: var(--surface);
@@ -344,4 +344,14 @@
   #glass-grain {
     display: none;
   }
+}
+
+/* Custom rounded-square logo in pill bar */
+#bar img[src$="logo.png"] {
+  border-radius: 7px;
+  object-fit: cover;
+  display: block;
+  border: none;
+  padding: 0;
+  background: transparent;
 }

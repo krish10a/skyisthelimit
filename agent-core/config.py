@@ -50,7 +50,7 @@ class Config:
         default_factory=lambda: os.getenv("ALWAYS_LIVE_ON_BOOT", "true").strip().lower() not in ("0", "false", "no")
     )
     idle_sleep_seconds: float = field(
-        default_factory=lambda: max(3.0, min(60.0, float(os.getenv("IDLE_SLEEP_SECONDS", "8"))))
+        default_factory=lambda: max(3.0, min(120.0, float(os.getenv("IDLE_SLEEP_SECONDS", "20"))))
     )
     wake_word_enabled: bool = field(
         default_factory=lambda: os.getenv("WAKE_WORD_ENABLED", "true").strip().lower() not in ("0", "false", "no")

@@ -27,7 +27,7 @@ public partial class PillWindow : Window
 {
     private const int WM_NCLBUTTONDOWN = 0x00A1;
     private const int HT_CAPTION = 0x0002;
-    private const double DefaultWidth = 240;
+    private const double DefaultWidth = 340;
     private const double DefaultHeight = 42;
 
     [DllImport("user32.dll")]

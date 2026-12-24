@@ -437,6 +437,25 @@ def build_function_declarations(mcp_bridge: Any | None = None) -> list[types.Fun
             ),
         ),
         types.FunctionDeclaration(
+            name="win_settings_open",
+            description=(
+                "Directly open a Windows 11 Settings page via ms-settings URI "
+                "(e.g., 'display', 'wifi', 'bluetooth', 'sound', 'privacy', 'apps', 'update' "
+                "or full 'ms-settings:...' URI). ALWAYS prefer this over manually clicking through Settings."
+            ),
+            behavior=types.Behavior.NON_BLOCKING,
+            parameters=types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "uri": types.Schema(
+                        type=types.Type.STRING,
+                        description="Settings shortcut name ('display', 'sound', 'wifi', ...) or 'ms-settings:...' URI.",
+                    )
+                },
+                required=["uri"],
+            ),
+        ),
+        types.FunctionDeclaration(
             name="shell_run",
             description="Run a PowerShell command (Tier 2 confirmation required; destructive commands hard-blocked).",
             behavior=types.Behavior.NON_BLOCKING,

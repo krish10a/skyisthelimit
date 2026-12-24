@@ -30,7 +30,7 @@ video.muted = true;
 
 // The window is transparent, so it must never be larger than what is drawn.
 // Grow it before the bar grows and shrink it after, or the edges are cut off.
-let size = { width: 240, height: 42 },
+let size = { width: 340, height: 42 },
   shrink;
 const measure = document.createElement("canvas").getContext("2d");
 function uiStateForMode(m) {
@@ -56,11 +56,11 @@ function uiStateForMode(m) {
 }
 
 function wantedWidth() {
-  if (!$("sheet").hidden || !$("settings").hidden) return 352;
-  if (mode === "review" || mode === "waiting") return 352;
+  if (!$("sheet").hidden || !$("settings").hidden) return 380;
+  if (mode === "review" || mode === "waiting") return 380;
   if (mode === "idle" && (!hint || input.value))
-    return over || input.value ? 320 : 240;
-  if (mode === "wake_standby") return over || input.value ? 320 : 240;
+    return over || input.value ? 360 : 340;
+  if (mode === "wake_standby") return over || input.value ? 360 : 340;
   if ((mode === "listening" || mode === "speaking") && !said) return 190;
   const style = getComputedStyle(input);
   measure.font = style.font || style.fontSize + " sans-serif";

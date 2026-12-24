@@ -21,6 +21,16 @@
 
 ---
 
+## Top 3 Qualities — Live Demos
+
+| Voice Waves & Hero | Live Glassmorphism Themes | Safety Tier-2 Review |
+| :---: | :---: | :---: |
+| ![Voice Waves](docs/assets/demo-1-voice-waves.gif) | ![Glass Themes](docs/assets/demo-2-glass-themes.gif) | ![Safety Review](docs/assets/demo-3-safety-review.gif) |
+
+<p align="center">
+  <img src="docs/assets/ui-hero.png" alt="Sky is the Limit Hero Pill" />
+</p>
+
 ## Architecture
 
 ```mermaid

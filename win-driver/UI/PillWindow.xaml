@@ -9,7 +9,7 @@
         Topmost="True"
         ShowInTaskbar="False"
         ResizeMode="NoResize"
-        Width="240"
+        Width="340"
         Height="42"
         UseLayoutRounding="False"
         SnapsToDevicePixels="False">

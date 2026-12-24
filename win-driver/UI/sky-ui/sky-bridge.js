@@ -22,7 +22,7 @@
     configured: true,
     setup: false,
     connected: true,
-    model: "WinSkydive Live · gemini-live-1",
+    model: "Sky is the Limit · gemini-live-1",
     provider: "gemini",
     hears: "ai",
     reviewMode: "matters",
@@ -49,7 +49,7 @@
     autoStart: false,
     sound: true,
     providers: [],
-    models: ["WinSkydive Live · gemini-live-1", "gemini-3.5-flash-lite"],
+    models: ["Sky is the Limit · gemini-live-1", "gemini-3.5-flash-lite"],
     voices: [],
     permissions: {
       input: "ready",
@@ -221,7 +221,7 @@
     send(name, ...args) {
       switch (name) {
         case "resize":
-          post("window.resize", { width: Number(args[0] || 240), height: Number(args[1] || 42) });
+          post("window.resize", { width: Number(args[0] || 340), height: Number(args[1] || 42) });
           break;
         case "command":
           post("ui.command", { text: String(args[0] || "") });
@@ -352,10 +352,10 @@
     row.appendChild(allowBtn);
     sheet.appendChild(row);
     sheet.hidden = false;
-    bar.style.width = "352px";
+    bar.style.width = "380px";
     requestAnimationFrame(() => {
       const targetH = Math.max(42, bar.offsetHeight || 160);
-      window.sky.send("resize", 352, targetH);
+      window.sky.send("resize", 380, targetH);
     });
   }
 
@@ -369,7 +369,7 @@
     if (bar && bar.dataset.state === "review") {
       bar.dataset.state = "idle";
     }
-    window.sky.send("resize", 240, 42);
+    window.sky.send("resize", 340, 42);
   }
 
   // Called from C# PillWindow via ExecuteScriptAsync
@@ -476,7 +476,7 @@
     row2.appendChild(retBtn);
     row2.appendChild(echoBtn);
 
-    const quitBtn = mkBtn("ws-quit", "Quit WinSkydive", "btn sec sm", () => post("ui.quit", {}));
+    const quitBtn = mkBtn("ws-quit", "Quit Sky is the Limit", "btn sec sm", () => post("ui.quit", {}));
     quitBtn.style.color = "var(--color-stop)";
 
     panel.appendChild(row1);

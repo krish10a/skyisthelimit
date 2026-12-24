@@ -366,7 +366,8 @@ class AgentHub:
             await asyncio.sleep(1.0)
             idle_s = time.monotonic() - self._last_activity_ts
             has_active_cmd = self._active_task is not None and not self._active_task.done()
-            if idle_s >= self.config.idle_sleep_seconds and not has_active_cmd and not self.live._vad_gate.in_speech:
+            has_active_tools = bool(self.live._tool_tasks)
+            if idle_s >= self.config.idle_sleep_seconds and not has_active_cmd and not has_active_tools and not self.live._vad_gate.in_speech:
                 logger.info("Idle for %.1fs (>= %.1fs); dropping to wake standby.", idle_s, self.config.idle_sleep_seconds)
                 await self.enter_wake_standby(reason="idle_sleep_timeout")
                 return
@@ -773,7 +774,7 @@ async def main() -> int:
         watchdog = asyncio.create_task(watch_parent_pid(args.parent_pid, hub.shutdown_event), name="parent-watchdog")
         logger.info("Parent-PID watchdog armed for WinDriver PID %d", args.parent_pid)
 
-    logger.info("WinSkydive v2.0.1 daemon ready | WinDriver=%s | port=%d", wd_status, hub.browser.port)
+    logger.info("Sky is the Limit v3.3.2 daemon ready | WinDriver=%s | port=%d", wd_status, hub.browser.port)
     try:
         await hub.shutdown_event.wait()
     except (KeyboardInterrupt, asyncio.CancelledError):

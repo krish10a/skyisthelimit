@@ -65,6 +65,7 @@ public sealed class DxgiCapture : IDisposable
     private bool _wgcAvailable;
     private bool _wgcChecked;
     private bool _backendLogged;
+    private bool _loggedBorderlessFallback;
     private string _activeBackend = "uninitialized";
     private int _desktopWidth;
     private int _desktopHeight;
@@ -583,7 +584,11 @@ public sealed class DxgiCapture : IDisposable
         // Avoid Windows 11 yellow WGC border flashing when borderless API isn't active: prefer zero-border GDI fallback.
         if (backend == "wgc")
         {
-            DriverLogger.Info("capture.wgc_borderless_unavailable", "Using zero-border gdi_fallback to avoid Windows capture border.");
+            if (!_loggedBorderlessFallback)
+            {
+                _loggedBorderlessFallback = true;
+                DriverLogger.Info("capture.wgc_borderless_unavailable", "Using zero-border gdi_fallback to avoid Windows capture border.");
+            }
             backend = "gdi_fallback";
             _activeBackend = backend;
         }

@@ -4,7 +4,7 @@
   margin: 0 auto;
   overflow: hidden;
   transition: width var(--motion-move) var(--ease-out);
-  width: 240px;
+  width: 340px;
 }
 #command {
   align-items: center;
