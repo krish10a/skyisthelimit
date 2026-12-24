@@ -9,10 +9,13 @@ from typing import Any, Awaitable, Callable
 from google.genai import types
 
 from brain import sys_tools
+from browser.headless_worker import browser_bg_fetch
 from config import Config
 from ipc.browser_server import BrowserBridgeError, BrowserBridgeServer
 from ipc.windriver_client import RpcError, WinDriverClient
 from safety.guardrails import ActionTier, Guardrails
+from sys_tools.native_fastpaths import fs_batch_summary, office_read_write, win_settings_open
+from sys_tools.persistent_shell import PersistentShell
 from telemetry import trace_event
 
 logger = logging.getLogger(__name__)
@@ -826,6 +829,51 @@ class ToolExecutor:
                 str(params["command"]),
                 timeout_s=int(params.get("timeout_s", 15)),
                 cwd=str(params["cwd"]) if params.get("cwd") else None,
+            )
+
+        if name == "shell_start":
+            if not hasattr(self, "_pshell"):
+                self._pshell = PersistentShell()
+            return await self._pshell.start(str(params["command"]), timeout_s=float(params.get("timeout_s", 3.0)))
+
+        if name == "shell_poll":
+            if not hasattr(self, "_pshell"):
+                self._pshell = PersistentShell()
+            return self._pshell.poll(str(params["op_id"]))
+
+        if name == "shell_cancel":
+            if not hasattr(self, "_pshell"):
+                self._pshell = PersistentShell()
+            return self._pshell.cancel(str(params["op_id"]))
+
+        if name == "office_read_write":
+            return office_read_write(
+                str(params["path"]),
+                action=str(params.get("action", "read")),
+                rows=params.get("rows"),
+                max_rows=int(params.get("max_rows", 200)),
+            )
+
+        if name == "win_settings_open":
+            return win_settings_open(str(params["uri"]))
+
+        if name == "fs_batch_summary":
+            return fs_batch_summary(str(params["root"]), pattern=str(params.get("pattern", "*")))
+
+        if name == "browser_bg_fetch":
+            return browser_bg_fetch(str(params["url"]), max_chars=int(params.get("max_chars", 8000)))
+
+        if name == "overlay_annotate":
+            return await self.windriver.overlay_annotate(list(params.get("annotations") or []))
+
+        if name == "uia_invoke_ref":
+            return await self.windriver.uia_invoke_ref(
+                int(params["ref_id"]),
+                str(params.get("state_id") or ""),
+                action=str(params.get("action") or "invoke"),
+                value=str(params["value"]) if params.get("value") is not None else None,
+                enter=bool(params.get("enter", False)),
+                expected_state_id=str(params["expected_state_id"]) if params.get("expected_state_id") else None,
             )
 
         if name.startswith("mcp_") and self.mcp_bridge is not None:

@@ -13,6 +13,8 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 from config import Config
+from llm.provider_router import ProviderRouter
+from vision.som_grounder import LazySomGrounder
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +167,8 @@ class VisionGrounder:
         self.config = config
         self._gemini_client: genai.Client | None = None
         self._breaker = _ProviderCircuitBreaker(max_failures=2, cooldown_s=300.0)
+        self.provider_router = ProviderRouter()
+        self.som_grounder = LazySomGrounder()
 
     def _provider_order(self) -> list[str]:
         pref = (self.config.grounder_provider or "gemini").strip().lower()

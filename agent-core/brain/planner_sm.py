@@ -14,7 +14,11 @@ from pydantic import BaseModel, Field
 from config import Config
 from ipc.browser_server import BrowserBridgeServer
 from ipc.windriver_client import WinDriverClient
+from llm.provider_router import ProviderRouter
+from memory.procedural_store import ProceduralStore
+from planner.assessor import Assessor
 from safety.guardrails import ActionTier, Guardrails
+from skills.skill_loader import match_skill
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +105,26 @@ class PlannerStateMachine:
         self._custom_plan_fn = plan_fn
         self._custom_verify_fn = verify_fn
         self._client: genai.Client | None = None
+        self.provider_router = ProviderRouter()
+        self.memory = ProceduralStore()
+        self.assessor = Assessor()
+
+    def build_task_context(self, goal: str, app_name: str = "") -> str:
+        parts: list[str] = []
+        skill = match_skill(goal)
+        if skill is not None:
+            parts.append(f"[Skill: {skill.name}] {skill.body}")
+        if app_name:
+            recipes = self.memory.get_recipes(app_name)
+            if recipes:
+                parts.append(f"[Recipes for {app_name}] " + "; ".join(r["hint"] for r in recipes[:3]))
+        active_provider = self.provider_router.get_active_provider()
+        if active_provider is not None:
+            parts.append(f"[Provider: {active_provider.name}]")
+        return "\n".join(parts)
+
+    def assess_completion(self, goal: str, trace_events: list[dict[str, Any]], final_obs: dict[str, Any] | None = None) -> Any:
+        return self.assessor.verify(goal, trace_events, final_obs)
 
     async def _emit_progress(self, text: str) -> None:
         if self.on_progress:
