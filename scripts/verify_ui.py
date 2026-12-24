@@ -581,7 +581,7 @@ async def run_verification(args: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Offline UI, Wave & Glassmorphism verification for WinSkydive v2.5.0")
+    parser = argparse.ArgumentParser(description="Offline UI, Wave & Glassmorphism verification for Sky is the Limit v3.3.2")
     parser.add_argument("--no-launch", action="store_true", help="Connect to an already running WinDriver instance")
     parser.add_argument("--exe", default=str(DEFAULT_EXE), help="Path to Release WinDriver.exe")
     parser.add_argument("--ws-url", default="ws://127.0.0.1:18789", help="WinDriver WebSocket URL")

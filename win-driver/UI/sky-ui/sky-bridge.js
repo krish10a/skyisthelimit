@@ -26,7 +26,7 @@
     provider: "gemini",
     hears: "ai",
     reviewMode: "matters",
-    version: "2.5.0-dev",
+    version: "3.3.2",
     preferences: "",
     show: "bar",
     voice_mode: "wake_standby",
