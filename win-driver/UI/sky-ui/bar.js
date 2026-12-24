@@ -123,7 +123,7 @@ function refresh() {
   input.placeholder =
     !$("sheet").hidden && $("sheet").dataset.kind === "reply"
       ? tr("Ask a follow-up…")
-      : hint || tr(mode === "wake_standby" ? "Say 'Hey Sky'…" : "Ask Opensky…");
+      : hint || tr(mode === "wake_standby" ? "Say 'Hey Sky'…" : "Remember, Sky is the Limit…");
   $("words").hidden = collapsedInput || (activeWave && !said);
   $("words").textContent = said;
   $("rec").hidden = !recording;
@@ -522,7 +522,7 @@ function capture() {
       .getDisplayMedia({ video: { frameRate: 24 }, audio: false })
       .catch((cause) => {
         if (v !== displayVersion) throw Error("Cancelled");
-        throw Error("Opensky couldn’t see the screen.", { cause });
+        throw Error("Sky is the Limit couldn’t see the screen.", { cause });
       });
     if (v !== displayVersion) {
       s.getTracks().forEach((t) => t.stop());

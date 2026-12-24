@@ -58,6 +58,7 @@ class AgentHub:
         self.voice_mode: str = "live" if config.voice_mode_default == "live" else "local"
         self.show_reticles: bool = config.show_reticles
         self.echo_gate: bool = config.voice_echo_gate
+        self.edge_glow: bool = False
 
         self.abort_event = asyncio.Event()
         self.shutdown_event = asyncio.Event()

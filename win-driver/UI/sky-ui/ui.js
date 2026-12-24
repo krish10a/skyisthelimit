@@ -1,4 +1,4 @@
-// Small builders shared by Opensky's windows. Text always goes in as text, so
+// Small builders shared by Sky is the Limit's windows. Text always goes in as text, so
 // a page, a file name or an AI reply can't add markup to these windows.
 const icon = (body) => {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");

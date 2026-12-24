@@ -6,7 +6,7 @@ from typing import Any
 
 from config import Config
 
-# Polite prefixes inspired by Opensky's app/commands.js
+# Polite prefixes inspired by Sky is the Limit's app/commands.js
 _PREFIX_RE = re.compile(
     r"^(?:hey,?\s+)?(?:win\s*skydive|skydive),?\s+|^(?:please,?\s+)?(?:can|could)\s+you\s+|^please,?\s+",
     re.IGNORECASE,

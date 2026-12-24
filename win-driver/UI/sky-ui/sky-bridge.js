@@ -1,5 +1,5 @@
-// WinSkydive WebView2 Preload Bridge for Opensky's exact renderer UI
-// Emulates Opensky's app/preload.js `window.sky` IPC contract over WebView2 postMessage.
+// WinSkydive WebView2 Preload Bridge for Sky is the Limit's exact renderer UI
+// Emulates Sky is the Limit's app/preload.js `window.sky` IPC contract over WebView2 postMessage.
 (() => {
   if (window.__WINSKYDIVE_BRIDGE_READY__) return;
   window.__WINSKYDIVE_BRIDGE_READY__ = true;
@@ -164,13 +164,13 @@
       try {
         fn(...args);
       } catch (err) {
-        console.error("[opensky-bridge] listener error", channel, err);
+        console.error("[skyisthelimit-bridge] listener error", channel, err);
       }
     }
   }
 
   // High-frequency CPU-only audio metering sink (never logs to console or window.sky)
-  window.__openskyAudioFrame = (frame) => {
+  window.__skyAudioFrame = (frame) => {
     if (!frame || typeof frame !== "object") return;
     const rawLevel = Number(frame.level);
     const level = Number.isFinite(rawLevel) ? Math.max(0, Math.min(1, rawLevel)) : 0;
@@ -191,8 +191,8 @@
       speaking: typeof frame.speaking === "boolean" ? frame.speaking : level > 0.02,
       ts_ms: Number.isFinite(Number(frame.ts_ms)) ? Number(frame.ts_ms) : Date.now(),
     };
-    if (window.__openskyWave && typeof window.__openskyWave.setFrame === "function") {
-      window.__openskyWave.setFrame(normalized);
+    if (window.__skyisthelimitWave && typeof window.__skyisthelimitWave.setFrame === "function") {
+      window.__skyisthelimitWave.setFrame(normalized);
     }
   };
 
@@ -209,7 +209,7 @@
       }
       if (!msg || typeof msg !== "object") return;
       if (msg.type === "ui.audio_level") {
-        window.__openskyAudioFrame(msg);
+        window.__skyAudioFrame(msg);
       }
     });
   }
@@ -270,7 +270,7 @@
         }
         if (name === "voice") {
           post("ui.voice_toggle", { source: "button", automatic: !!args[0] });
-          // Return null so Opensky's bar.js does NOT grab a second duplicate mic stream.
+          // Return null so Sky is the Limit's bar.js does NOT grab a second duplicate mic stream.
           resolve(null);
           return;
         }
@@ -299,7 +299,7 @@
     },
   };
 
-  // Render Opensky's exact Tier 2 confirmation card inline inside #sheet
+  // Render Sky is the Limit's exact Tier 2 confirmation card inline inside #sheet
   function renderReviewSheet(data) {
     const sheet = document.getElementById("sheet");
     const bar = document.getElementById("bar");
@@ -409,7 +409,7 @@
     }
   };
 
-  // Wire real WinSkydive action bar inside Opensky's #settings sheet and hide dead Electron-only rows.
+  // Wire real WinSkydive action bar inside Sky is the Limit's #settings sheet and hide dead Electron-only rows.
   function enhanceSettingsPanel() {
     const settings = document.getElementById("settings");
     const bar = document.getElementById("bar");
@@ -485,8 +485,8 @@
     settings.appendChild(panel);
   }
 
-  // Synchronous inspection seam for offline UI verification (`verify_v2_5_ui.py`)
-  window.__openskyInspect = () => {
+  // Synchronous inspection seam for offline UI verification (`verify_ui.py`)
+  window.__skyInspect = () => {
     const bar = document.getElementById("bar");
     const waveEl = document.getElementById("wave");
     const sheetEl = document.getElementById("sheet");
@@ -496,7 +496,7 @@
     const waveStyle = waveEl ? getComputedStyle(waveEl) : null;
     const barRect = bar ? bar.getBoundingClientRect() : { width: 0, height: 0 };
     const waveRect = waveEl ? waveEl.getBoundingClientRect() : { width: 0, height: 0 };
-    const w = window.__openskyWave;
+    const w = window.__skyisthelimitWave;
     const state = bar?.dataset?.state || "idle";
 
     return {
@@ -535,7 +535,7 @@
       },
       settings: {
         open: Boolean(settingsEl && !settingsEl.hidden),
-        page: window.__openskySettings?.getPage?.() || "",
+        page: window.__skyisthelimitSettings?.getPage?.() || "",
         glassPreset: currentSettings.glassPreset,
         glassOpacity: currentSettings.glassOpacity,
         glassBlur: currentSettings.glassBlur,
@@ -549,13 +549,13 @@
     };
   };
 
-  // Synchronous test action seam for offline UI verification (`verify_v2_5_ui.py`)
-  window.__openskyTestAction = (action, params = {}) => {
+  // Synchronous test action seam for offline UI verification (`verify_ui.py`)
+  window.__skyTestAction = (action, params = {}) => {
     switch (action) {
       case "open_settings": {
         const targetPage = params?.page || "main";
-        if (window.__openskySettings?.open) {
-          window.__openskySettings.open(targetPage);
+        if (window.__skyisthelimitSettings?.open) {
+          window.__skyisthelimitSettings.open(targetPage);
         } else if (typeof window.openSettings === "function") {
           window.openSettings(targetPage);
         }
@@ -564,12 +564,12 @@
           ok: true,
           action,
           open: !document.getElementById("settings")?.hidden,
-          page: window.__openskySettings?.getPage?.() || targetPage,
+          page: window.__skyisthelimitSettings?.getPage?.() || targetPage,
         };
       }
       case "close_settings": {
-        if (window.__openskySettings?.close) {
-          window.__openskySettings.close();
+        if (window.__skyisthelimitSettings?.close) {
+          window.__skyisthelimitSettings.close();
         } else if (typeof window.closeSettings === "function") {
           window.closeSettings();
         }
@@ -618,18 +618,18 @@
     }
   };
 
-  window.__openskyBridgeInternal = {
+  window.__skyisthelimitBridgeInternal = {
     applyGlassTokens,
     enhanceSettingsPanel,
     savePersistedPrefs,
   };
 
-  // Apply Windows corner radius class matching Opensky's `.win` override
+  // Apply Windows corner radius class matching Sky is the Limit's `.win` override
   document.addEventListener("DOMContentLoaded", () => {
     document.documentElement.classList.add("win");
     applyGlassTokens(currentSettings);
 
-    // Track clicks on core Opensky pill buttons for unified debug telemetry
+    // Track clicks on core Sky is the Limit pill buttons for unified debug telemetry
     for (const id of ["go", "stop", "gear", "carry"]) {
       const btn = document.getElementById(id);
       if (btn) {
@@ -644,7 +644,7 @@
         attributeFilter: ["hidden"],
       });
     }
-    // Native Win32 dragging on the Opensky icon handle
+    // Native Win32 dragging on the Sky is the Limit icon handle
     const handle = document.querySelector("#command img");
     if (handle) {
       handle.addEventListener("mousedown", (e) => {

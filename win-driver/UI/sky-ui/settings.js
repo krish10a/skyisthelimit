@@ -239,10 +239,10 @@ const pages = {
       ),
       prefs.platform !== "linux" &&
         row(
-          tr("Show Opensky in"),
+          tr("Show Sky is the Limit in"),
           "",
           segments(
-            tr("Show Opensky in"),
+            tr("Show Sky is the Limit in"),
             [
               ["bar", tr(places[0])],
               ["dock", tr(places[1])],
@@ -454,7 +454,7 @@ const pages = {
       section("language", tr("Language"), languageName(prefs.language)),
       prefs.voice &&
         toggles(
-          tr("Start listening when Opensky opens"),
+          tr("Start listening when Sky is the Limit opens"),
           prefs.hears === "ai" &&
             tr(
               "Your voice and screen go to {service} until you stop. This can cost money.",
@@ -537,7 +537,7 @@ const pages = {
           {
             value: "never",
             title: tr("Never"),
-            detail: tr("Opensky acts without checking with you."),
+            detail: tr("Sky is the Limit acts without checking with you."),
           },
         ],
         prefs.reviewMode,
@@ -577,13 +577,13 @@ const pages = {
       return [
         tip(
           tr(
-            "Your desktop doesn’t let apps set this. Add a shortcut in its keyboard settings that opens Opensky.",
+            "Your desktop doesn’t let apps set this. Add a shortcut in its keyboard settings that opens Sky is the Limit.",
           ),
         ),
       ];
     return [
       caps(Array.isArray(prefs?.shortcutKeys) ? prefs.shortcutKeys : []),
-      tip(tr("Opens and hides Opensky from any app.")),
+      tip(tr("Opens and hides Sky is the Limit from any app.")),
       two(btn("sec", tr("Change"), () => recordShortcut())),
     ];
   },
@@ -597,9 +597,9 @@ const pages = {
       section(
         "instructions",
         tr("Instructions"),
-        tr("How Opensky should work with you"),
+        tr("How Sky is the Limit should work with you"),
       ),
-      // Elsewhere Opensky has its own pointer, so there is nothing to pause.
+      // Elsewhere Sky is the Limit has its own pointer, so there is nothing to pause.
       prefs.platform === "linux" &&
         row(
           tr("Pause when I move the mouse"),
@@ -691,7 +691,7 @@ const pages = {
   },
   updates() {
     return [
-      row("Opensky " + prefs.version, prefs.updateProgress, ""),
+      row("Sky is the Limit " + prefs.version, prefs.updateProgress, ""),
       prefs.packaged &&
         toggles(
           tr(prefs.updatesItself ? "Update automatically" : "Check every day"),
@@ -891,8 +891,8 @@ function settingsBack() {
 function applyPrefs(next, opts = {}) {
   prefs = next || {};
   input.lang = prefs.language === "auto" ? "" : prefs.language || "";
-  if (window.__openskyBridgeInternal?.applyGlassTokens) {
-    window.__openskyBridgeInternal.applyGlassTokens(prefs);
+  if (window.__skyisthelimitBridgeInternal?.applyGlassTokens) {
+    window.__skyisthelimitBridgeInternal.applyGlassTokens(prefs);
   }
   refresh();
   if (
@@ -911,7 +911,7 @@ function applyPrefs(next, opts = {}) {
   list()[at]?.focus({ preventScroll: true });
 }
 
-window.__openskySettings = {
+window.__skyisthelimitSettings = {
   getPage: () => page,
   open: openSettings,
   close: closeSettings,

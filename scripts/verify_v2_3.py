@@ -50,7 +50,7 @@ async def main() -> int:
     try:
         ping = await wait_ready(wd)
         print(f"[INFO] WinDriver ready | apps={ping.get('indexed_apps')} | dpi={ping.get('dpi_mode')}")
-        await asyncio.sleep(1.5)  # Allow WebView2 Opensky UI to load
+        await asyncio.sleep(1.5)  # Allow WebView2 Sky is the Limit UI to load
 
         # 1. Notepad open + clean app.close
         await wd.launch_or_focus("notepad")
@@ -83,7 +83,7 @@ async def main() -> int:
         except Exception as exc:
             print(f"[3/5] WhatsApp UWP close    : FAIL | {exc}")
 
-        # 4. WebView2 Opensky UI state/review transitions + 0 JS errors
+        # 4. WebView2 Sky is the Limit UI state/review transitions + 0 JS errors
         await wd.ui_set_state("listening", "Testing v2.3.0 UI", "Live")
         await wd.ui_set_voice_level(0.6, "Hello WinSkydive", "live")
         await asyncio.sleep(0.4)

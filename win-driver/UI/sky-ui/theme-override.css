@@ -1,7 +1,7 @@
 /* ==========================================================================
    WinSkydive Pure Liquid Frosted Glassmorphism Skin (v2.5.0)
    Pure CSS custom properties & surface overrides ONLY.
-   OpenSky layout geometry, spacing, radii, and cubic-bezier(0.2, 0.8, 0.2, 1)
+   Sky is the Limit layout geometry, spacing, radii, and cubic-bezier(0.2, 0.8, 0.2, 1)
    motion curves remain 100% untouched.
    ========================================================================== */
 
@@ -13,7 +13,7 @@
   --ui: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   --mono: "Cascadia Code", Consolas, monospace;
 
-  /* Live Glass Controls (persisted & updated via settings.js / opensky-bridge.js) */
+  /* Live Glass Controls (persisted & updated via settings.js / sky-bridge.js) */
   --glass-opacity: 0.56;
   --glass-blur: 24px;
   --glass-glow: 1;

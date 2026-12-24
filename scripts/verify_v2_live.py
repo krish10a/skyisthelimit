@@ -76,8 +76,8 @@ async def main() -> int:
     br = BrowserBridgeServer(host=cfg.browser_ws_host, port=0, timeout_s=15.0)
 
     try:
-        # [1] WebView2CompositionControl Opensky UI Smoke Test
-        print("\n=== [1] WebView2CompositionControl Opensky UI Smoke Test ===")
+        # [1] WebView2CompositionControl Sky is the Limit UI Smoke Test
+        print("\n=== [1] WebView2CompositionControl Sky is the Limit UI Smoke Test ===")
         proc = subprocess.Popen([str(RELEASE_EXE)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if not wait_for_port("127.0.0.1", 18789, timeout_s=12.0):
             print("FAIL: Release WinDriver.exe did not bind :18789")
@@ -90,8 +90,8 @@ async def main() -> int:
         err_log = Path.home() / "AppData" / "Local" / "WinSkydive" / "logs" / "webview2_errors.log"
         err_before = err_log.stat().st_size if err_log.exists() else 0
 
-        await wd.ui_set_state("listening", "Hello Opensky", "Live")
-        await wd.ui_set_voice_level(0.7, "Hello Opensky...", "live")
+        await wd.ui_set_state("listening", "Hello Sky is the Limit", "Live")
+        await wd.ui_set_voice_level(0.7, "Hello Sky is the Limit...", "live")
         await wd.ui_show_review("rev_v2", "Confirm test", "WebView2 parity check", tier=2)
         await asyncio.sleep(0.3)
         await wd.ui_hide_review("rev_v2")
@@ -99,7 +99,7 @@ async def main() -> int:
         assert proc.poll() is None, "WinDriver exited prematurely!"
         err_after = err_log.stat().st_size if err_log.exists() else 0
         js_errors = 0 if err_after == err_before else len(err_log.read_text(encoding="utf-8").splitlines())
-        print(f"PASS WebView2CompositionControl loaded https://opensky.local/index.html & handled all UI RPCs (js_errors={js_errors})")
+        print(f"PASS WebView2CompositionControl loaded https://skyisthelimit.local/index.html & handled all UI RPCs (js_errors={js_errors})")
         assert js_errors == 0, f"WebView2 reported {js_errors} JS error(s)!"
 
         # [2] Live 2-Turn Full-Duplex Audio Test on ONE Unbroken gemini-live-1 Session

@@ -38,7 +38,7 @@ def main() -> int:
             results.append((idx, name, False, ms, str(exc)[:60]))
 
     def _t1():
-        p = _REPO / "win-driver" / "UI" / "opensky-ui" / "theme-override.css"
+        p = _REPO / "win-driver" / "UI" / "sky-ui" / "theme-override.css"
         assert p.exists() and "frosted-dark" in p.read_text(encoding="utf-8")
         return "glassmorphism css ok"
 

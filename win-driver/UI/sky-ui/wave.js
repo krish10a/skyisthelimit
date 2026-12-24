@@ -1,5 +1,5 @@
 // The voice shape: a mountain ridge that rises with the real microphone/TTS level
-// and 8 log-spaced voice-formant bands, matching Opensky v0.9.3's 6-octave ridge math.
+// and 8 log-spaced voice-formant bands, matching Sky is the Limit v0.9.3's 6-octave ridge math.
 const hash = (n) => {
   const s = Math.sin(n * 127.1) * 43758.5453;
   return s - Math.floor(s);
@@ -124,7 +124,7 @@ class Wave {
         : { matches: false };
 
     if (typeof window !== "undefined") {
-      window.__openskyWave = this;
+      window.__skyisthelimitWave = this;
     }
   }
 
@@ -173,7 +173,7 @@ class Wave {
 
   start() {
     if (typeof window !== "undefined") {
-      window.__openskyWave = this;
+      window.__skyisthelimitWave = this;
     }
     if (!this.canvas || this.canvas.hidden) return;
     if (this.frame) return;

@@ -28,3 +28,6 @@ Thumbs.db
 # v3.0.0 build artifacts & local procedural memory DB
 dist/
 *.db
+
+# Raw uncropped local logo source
+/skyisthelimit.png

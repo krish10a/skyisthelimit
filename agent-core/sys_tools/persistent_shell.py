@@ -50,12 +50,14 @@ class PersistentShell:
             f"Write-Output \"{_END_MARKER}|$ec|$(Get-Location)\""
         )
         try:
+            creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             proc = subprocess.Popen(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", wrapped],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 env=self._env,
+                creationflags=creation_flags,
             )
             with self._lock:
                 self._procs[op.op_id] = proc

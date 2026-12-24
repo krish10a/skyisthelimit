@@ -10,7 +10,7 @@ using WinSkydive.WinDriver.Core;
 namespace WinSkydive.WinDriver.UI;
 
 /// <summary>
-/// Hosts Opensky's exact HTML/CSS/SVG/JS renderer natively inside WPF via WebView2CompositionControl
+/// Hosts Sky is the Limit's exact HTML/CSS/SVG/JS renderer natively inside WPF via WebView2CompositionControl
 /// (true per-pixel alpha transparency, zero Electron/Node overhead, native Win32 drag).
 /// </summary>
 /// <remarks>
@@ -132,9 +132,9 @@ public partial class PillWindow : Window
             core.Settings.AreDevToolsEnabled = false;
 #endif
 
-            string uiFolder = Path.Combine(AppContext.BaseDirectory, "UI", "opensky-ui");
+            string uiFolder = Path.Combine(AppContext.BaseDirectory, "UI", "sky-ui");
             core.SetVirtualHostNameToFolderMapping(
-                "opensky.local",
+                "skyisthelimit.local",
                 uiFolder,
                 CoreWebView2HostResourceAccessKind.Allow);
 
@@ -152,12 +152,12 @@ public partial class PillWindow : Window
                 }
                 else
                 {
-                    Console.WriteLine("[PillWindow] Loaded https://opensky.local/index.html via WebView2CompositionControl");
+                    Console.WriteLine("[PillWindow] Loaded https://skyisthelimit.local/index.html via WebView2CompositionControl");
                 }
             };
 
             _webReady = true;
-            core.Navigate("https://opensky.local/index.html");
+            core.Navigate("https://skyisthelimit.local/index.html");
         }
         catch (Exception ex)
         {
@@ -368,7 +368,7 @@ public partial class PillWindow : Window
             if (!_webReady || !_uiLoaded || WebView.CoreWebView2 is null)
                 throw new InvalidOperationException("WebView2 UI is not loaded.");
             return WebView.CoreWebView2.ExecuteScriptAsync(
-                "window.__openskyInspect ? window.__openskyInspect() : { ok: false, error: 'missing_openskyInspect' }");
+                "window.__skyInspect ? window.__skyInspect() : { ok: false, error: 'missing_skyisthelimitInspect' }");
         });
         string raw = await (await op.Task.ConfigureAwait(false)).ConfigureAwait(false);
         using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(raw) ? "null" : raw);
@@ -407,7 +407,7 @@ public partial class PillWindow : Window
             ? p.GetRawText()
             : "null";
         string script =
-            $"window.__openskyTestAction ? window.__openskyTestAction({actionLiteral}, {paramsLiteral}) : {{ ok: false, error: 'missing_openskyTestAction' }}";
+            $"window.__skyTestAction ? window.__skyTestAction({actionLiteral}, {paramsLiteral}) : {{ ok: false, error: 'missing_skyisthelimitTestAction' }}";
 
         var op = Dispatcher.InvokeAsync(() =>
         {

@@ -65,7 +65,7 @@
   <sys:Double x:Key="SizeCaption">13</sys:Double>
   <sys:Double x:Key="SizeSystem">12</sys:Double>
 
-  <!-- Opensky .win Geometry Tokens (for M2 WPF Pill) -->
+  <!-- Sky is the Limit .win Geometry Tokens (for M2 WPF Pill) -->
   <sys:Double x:Key="PillCollapsedWidth">240</sys:Double>
   <sys:Double x:Key="PillExpandedWidth">320</sys:Double>
   <sys:Double x:Key="PillSheetWidth">352</sys:Double>
@@ -79,7 +79,7 @@
   <CornerRadius x:Key="RadiusSmall">4</CornerRadius>
   <CornerRadius x:Key="RadiusPill">8</CornerRadius>
 
-  <!-- Motion Durations (matching Opensky ease-out timings) -->
+  <!-- Motion Durations (matching Sky is the Limit ease-out timings) -->
   <Duration x:Key="MotionQuick">0:0:0.200</Duration>
   <Duration x:Key="MotionMove">0:0:0.400</Duration>
   <Duration x:Key="MotionArrive">0:0:0.700</Duration>

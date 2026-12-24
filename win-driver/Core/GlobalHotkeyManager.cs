@@ -5,7 +5,7 @@ using System.Windows.Interop;
 namespace WinSkydive.WinDriver.Core;
 
 /// <summary>
-/// Registers global hotkeys using Opensky's fallback chain:
+/// Registers global hotkeys using Sky is the Limit's fallback chain:
 /// Ctrl+Space -> Alt+Space -> Ctrl+Alt+Space.
 /// Dynamically registers global Escape ONLY while busy or review_sheet is active.
 /// </summary>

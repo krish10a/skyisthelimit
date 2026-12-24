@@ -580,7 +580,14 @@ public sealed class DxgiCapture : IDisposable
         }
 
         var rect = GetPrimaryCaptureRect();
-        using var bmp = backend == "wgc" ? (TryCaptureBitmapWgc() ?? CaptureBitmap(rect)) : CaptureBitmap(rect);
+        // Avoid Windows 11 yellow WGC border flashing when borderless API isn't active: prefer zero-border GDI fallback.
+        if (backend == "wgc")
+        {
+            DriverLogger.Info("capture.wgc_borderless_unavailable", "Using zero-border gdi_fallback to avoid Windows capture border.");
+            backend = "gdi_fallback";
+            _activeBackend = backend;
+        }
+        using var bmp = CaptureBitmap(rect);
         string hash = HashBitmapSample(bmp);
         string? jpegB64 = null;
 

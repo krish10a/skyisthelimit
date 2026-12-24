@@ -11,7 +11,7 @@ Root: `c:\Users\ASUS\Desktop\skyisthelimit\`
 | `win-driver/` | C# (`.NET 9`) + WPF | Headless native daemon, `PerMonitorV2` DPI, `Get-StartApps` UWP/Win32 cache, Explorer medium-integrity launching, reliable foreground focus, localhost WS server (`:18789`), `Themes/Theme.xaml` tokens | No full WPF pill UI animations (M2), no DXGI capture (M2/M3), no full UIA tree walker (M3) |
 | `browser-ext/` | Chrome/Edge/Brave Manifest V3 | Local WS client (`:18790`), MV3 keepalive (`ping` + `chrome.alarms`), privacy domain blocking, Shadow-DOM-aware interactive DOM snapshot (`#refs`), SPA `wait_ready`, rich-editor typing (`contenteditable`/Quill) | No browser launch flags, no remote telemetry, no credential autofill |
 | `agent-core/` | Python 3.11+ (`asyncio`) | Gear 0 deterministic local router (<250 ms), 3-tier safety guardrails, unified tool executors, Gear 1 `gemini-live-1` WS session, IPC bridges, CLI + latency telemetry | No local LLMs/VLMs on RTX 2050, no `sherpa-onnx` voice pipeline (M4), no OpenRouter pixel grounder (M3) |
-| `docs/` | Markdown | Extracted design specs (`OPENSKY_UI_SPEC.md`) | — |
+| `docs/` | Markdown | Extracted design specs (`SKY_UI_SPEC.md`) | — |
 | `scripts/` | PowerShell / Python | Dev startup (`dev_up.ps1`) and automated Milestone 1 verification (`verify_m1.py`) | — |
 
 ## 2. Hardware & Resource Limits (Strict)

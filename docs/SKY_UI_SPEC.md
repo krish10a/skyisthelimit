@@ -1,6 +1,6 @@
-# Opensky UI, Animation & Hotkey Spec (`OPENSKY_UI_SPEC.md`)
+# Sky is the Limit UI, Animation & Hotkey Spec (`SKY_UI_SPEC.md`)
 
-> Extracted read-only from the local Opensky **v0.9.3** installation at `C:\Users\ASUS\AppData\Local\Programs\opensky\resources\app.asar`.
+> Extracted read-only from the local Sky is the Limit **v0.9.3** installation at `C:\Users\ASUS\AppData\Local\Programs\skyisthelimit\resources\app.asar`.
 > Files inspected: `app/tokens.css`, `app/ui.css`, `app/bar.css`, `app/bar.html`, `app/bar-bounds.js`, `app/controls/review.css`, `app/controls/review.html`, `app/controls/review.js`, `app/label.css`, `app/menu.css`, `app/wave.js`, `app/hotkey.js`, `app/shortcuts.js`, `app/commands.js`, `app/windows-apps.js`, `app/main.js`.
 
 ---
@@ -100,18 +100,18 @@
 
 ## 4. Local-Router Command Patterns Worth Porting (`app/commands.js`, `app/shortcuts.js`, `app/windows-apps.js`)
 
-- **Polite prefix stripping:** `"hey opensky/winskydive"`, `"please"`, `"can/could you"`, trailing `", please"`.
+- **Polite prefix stripping:** `"hey skyisthelimit/winskydive"`, `"please"`, `"can/could you"`, trailing `", please"`.
 - **Single-intent app launch:** `/^open (?:up )?(?:(?:my|the) )?([a-z ]+?)(?: (app|folder))?$/`
 - **Alias normalization:** `"vs code"` / `"visual studio code"` → `"vscode"`, `"google chrome"` → `"chrome"`, `"microsoft edge"` → `"edge"`, `"file explorer"` → `"files"`, `"system settings"` → `"settings"`.
 - **Known Windows UWP/MSIX AppIDs observed:**
   - `WhatsApp`: `5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App` (verified live on this PC)
   - `Teams`: `MSTeams_8wekyb3d8bbwe!MSTeams`
 - **Navigation / shortcut patterns (for M2/M3):** `scroll up/down`, `go to tab [1-9]`, `next/previous/last tab`, `a little more` (15s follow-up context after local scroll only).
-- **WinSkydive Advantage:** Opensky hardcodes only 6 Windows apps (`edge`, `word`, `excel`, `vscode`, `whatsapp`, `teams`). WinSkydive dynamically indexes **all** installed Win32 + UWP/MSIX apps via `Get-StartApps` (cached in `%LOCALAPPDATA%\WinSkydive\apps_cache.json`) and adds real DOM-level Chrome/Edge automation via our MV3 extension (`:18790`).
+- **WinSkydive Advantage:** Sky is the Limit hardcodes only 6 Windows apps (`edge`, `word`, `excel`, `vscode`, `whatsapp`, `teams`). WinSkydive dynamically indexes **all** installed Win32 + UWP/MSIX apps via `Get-StartApps` (cached in `%LOCALAPPDATA%\WinSkydive\apps_cache.json`) and adds real DOM-level Chrome/Edge automation via our MV3 extension (`:18790`).
 
 ---
 
 ## 5. Milestone 2 WPF Customization Strategy
 
-- Preserve Opensky's exact **layout geometry** (`240×42` collapsed, `320×42` expanded, `352px` sheet/review card, `.win` corner radii, top-center anchor logic, `430ms` shrink delay) and **easing curves** (`CubicEase` / `SplineDoubleKeyFrame(0.2, 0.8, 0.2, 1)` matching `200ms` / `400ms` / `700ms`).
+- Preserve Sky is the Limit's exact **layout geometry** (`240×42` collapsed, `320×42` expanded, `352px` sheet/review card, `.win` corner radii, top-center anchor logic, `430ms` shrink delay) and **easing curves** (`CubicEase` / `SplineDoubleKeyFrame(0.2, 0.8, 0.2, 1)` matching `200ms` / `400ms` / `700ms`).
 - Customize **colors, glass tint, borders, and fonts solely through `win-driver/Themes/Theme.xaml`** (`Graphite / Electric Cyan` palette + `Segoe UI Variable Display` / `Cascadia Code` fonts) — zero hardcoded hex colors inside WPF views.
