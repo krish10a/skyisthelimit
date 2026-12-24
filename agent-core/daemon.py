@@ -288,7 +288,15 @@ class AgentHub:
                 self.audio.start(self._loop)
                 self.audio.enqueue_playback(pcm)
 
-            # 2. If user spoke an inline command ("Hey Sky, open WhatsApp"), run it immediately!
+            # 2. Summon context snapshot (non-blocking <= 400ms timeout)
+            if self.windriver.is_connected:
+                try:
+                    summon = await asyncio.wait_for(self.windriver.context_summon_snapshot(), timeout=0.4)
+                    self._last_summon_context = summon
+                except Exception:
+                    self._last_summon_context = None
+
+            # 3. If user spoke an inline command ("Hey Sky, open WhatsApp"), run it immediately!
             if match.remainder:
                 local = self.router.route(match.remainder)
                 if local is not None:
@@ -411,6 +419,10 @@ class AgentHub:
             )
         elif event == "ui.voice_toggle":
             asyncio.create_task(self.toggle_voice())
+        elif event == "memory.clear":
+            from memory.procedural_store import ProceduralStore
+            ProceduralStore().clear_all()
+            trace_event("memory", "cleared", data={"source": "ui"})
         elif event == "ui.settings_changed":
             self.apply_settings(data)
             asyncio.create_task(self._push_status())
@@ -457,6 +469,12 @@ class AgentHub:
         if isinstance(data.get("echo_gate"), bool):
             self.echo_gate = data["echo_gate"]
             self.audio.echo_gate = self.echo_gate
+        if isinstance(data.get("edge_glow"), bool):
+            self.edge_glow = data["edge_glow"]
+        if isinstance(data.get("enable_som"), bool) and hasattr(self, "som_grounder"):
+            self.som_grounder.enabled = data["enable_som"]
+            if not data["enable_som"]:
+                self.som_grounder.unload()
 
     def handle_screen_frame(self, data: dict[str, Any]) -> None:
         """Forward only non-redacted screen frames to active gemini-live-1 session."""

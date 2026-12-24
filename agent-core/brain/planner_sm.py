@@ -231,6 +231,9 @@ class PlannerStateMachine:
 
         await self._emit_progress("Planning…")
         ctx = await self._get_os_context()
+        task_ctx = self.build_task_context(goal)
+        if task_ctx:
+            ctx["task_context"] = task_ctx
         if context_hint:
             ctx["hint"] = context_hint
 

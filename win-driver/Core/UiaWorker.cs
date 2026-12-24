@@ -14,11 +14,13 @@ namespace WinSkydive.WinDriver.Core;
 /// </summary>
 public sealed class UiaWorker : IDisposable
 {
-    private const int DefaultMaxNodes = 300;
+    private const int DefaultMaxNodes = 250;
+    private const int DefaultMaxDepth = 12;
     private const int DefaultMaxControls = 96;
     private const int DefaultTimeoutMs = 350;
     private const int MaxDriftPixels = 40;
     private const int MaxCachedSnapshots = 8;
+    private int _consecutiveFailures;
 
     private static readonly Dictionary<int, string> InteractiveTypes = new()
     {
@@ -193,7 +195,8 @@ public sealed class UiaWorker : IDisposable
         }
         catch (COMException cex)
         {
-            DriverLogger.Warn("uia.window_unavailable", $"hwnd={targetHwnd} hresult=0x{cex.HResult:X8}");
+            _consecutiveFailures++;
+            DriverLogger.Warn("uia.window_unavailable", $"hwnd={targetHwnd} hresult=0x{cex.HResult:X8} failures={_consecutiveFailures}");
             throw new InvalidOperationException("WINDOW_UNAVAILABLE_OR_CLOSING");
         }
         catch (Exception ex)

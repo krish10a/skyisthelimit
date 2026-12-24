@@ -69,3 +69,44 @@ def test_cli_skills_and_memory_flags():
     r_mem = subprocess.run([str(py), str(cli), "--memory"], capture_output=True, text=True, check=False)
     assert r_mem.returncode == 0
     assert "Memory stats:" in r_mem.stdout
+
+
+def test_daemon_memory_clear_ipc():
+    cfg = Config(wake_word_enabled=False)
+    hub = AgentHub(cfg, cli_confirm_fallback=False)
+    hub._on_windriver_event("memory.clear", {})
+    # Must not raise
+
+
+def test_daemon_apply_settings_v3_flags():
+    cfg = Config(wake_word_enabled=False)
+    hub = AgentHub(cfg, cli_confirm_fallback=False)
+    hub.apply_settings({"edge_glow": True, "enable_som": False})
+    assert hub.edge_glow is True
+    assert hub.som_grounder.enabled is False
+
+
+def test_planner_build_task_context_uses_skill_and_provider():
+    from brain.planner_sm import PlannerStateMachine
+    from safety.guardrails import Guardrails
+    cfg = Config()
+    pm = PlannerStateMachine(cfg, MagicMock(), MagicMock(), Guardrails(cfg))
+    ctx = pm.build_task_context("please audit repo health")
+    assert "[Skill: repo-audit]" in ctx
+
+
+def test_planner_assess_completion_delegates_to_assessor():
+    from brain.planner_sm import PlannerStateMachine
+    from safety.guardrails import Guardrails
+    cfg = Config()
+    pm = PlannerStateMachine(cfg, MagicMock(), MagicMock(), Guardrails(cfg))
+    res = pm.assess_completion("goal", [{"ok": True, "verified_effect": True}], {"exit_code": 0})
+    assert res.verdict == "passed"
+
+
+def test_guardrails_exact_token_rejects_mutation():
+    from safety.guardrails import Guardrails
+    g = Guardrails(Config())
+    tok = g.issue_approval_token("shell_run", {"command": "dir"}, state_id="s1")
+    assert g.consume_approval_token(tok, "shell_run", {"command": "del /s"}, state_id="s1") is False
+    assert g.consume_approval_token(tok, "shell_run", {"command": "dir"}, state_id="s1") is True

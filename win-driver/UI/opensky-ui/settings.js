@@ -11,6 +11,12 @@ const here = () =>
   );
 const set = async (name, value) =>
   applyPrefs(await sky.invoke("set", name, value));
+// v3.1.0 guarded helpers for Autonomous Edge Glow, Lazy OmniParser SoM, and Procedural Memory clear.
+window.__winSkydiveV3Prefs = {
+  setEdgeGlow: (on) => set("edge_glow", !!on),
+  setEnableSom: (on) => set("enable_som", !!on),
+  clearMemory: () => sky.send && sky.send("memory.clear", {}),
+};
 // Run something from a page and show its problem there, not over it.
 const attempt = (fn) => async (value) => {
   $("settings").querySelector(".problem")?.remove();
