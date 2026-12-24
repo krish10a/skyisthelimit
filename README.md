@@ -1,49 +1,89 @@
-# WinSkydive v1.0
+<p align="center">
+  <img src="docs/assets/logo.png" width="140" alt="Sky is the Limit Logo" />
+</p>
 
-Fast, Windows-native, hybrid AI desktop agent designed for **low RAM/VRAM laptops** (16 GB RAM, RTX 2050 4 GB VRAM untouched by local models).
+<h1 align="center">Sky is the Limit</h1>
 
-## Architecture (3 Gears × 4 Action Rungs)
+<p align="center">
+  <strong>Remember, Sky is the Limit</strong><br />
+  Hyper-fast, Windows 11–native hybrid AI desktop copilot with Liquid Frosted Glassmorphism UI, real-time 60 FPS voice waves, and strict NOCA safety guardrails.
+</p>
 
-| Gear | Engine | Purpose | Cost / Latency |
-| --- | --- | --- | --- |
-| **Gear 0** | Local deterministic router + CPU `Silero VAD` / `sherpa-onnx` Moonshine Tiny | Single-intent app launches, URL shortcuts, window/tab introspection, $0 CPU voice | `$0` · `< 250 ms` |
-| **Gear 1** | `gemini-live-1` (`v1beta`, `MINIMAL`, `NON_BLOCKING` tools) | Fast multi-step orchestration & continuous **Skydive Live** audio + change-gated screen streaming | Live WS |
-| **Gear 2** | `gemini-3.8-flash` UFO² State Machine (`PLAN → ACT → WAIT_UI_SETTLE → VERIFY → RECOVER`) | Deep recovery, structured plans, and full rung escalation | On-demand |
+<p align="center">
+  <img alt="Platform" src="https://img.shields.io/badge/Windows-11-0078D4?style=flat-square&logo=windows" />
+  <img alt=".NET" src="https://img.shields.io/badge/.NET-9%20WinExe-512BD4?style=flat-square&logo=dotnet" />
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.14-3776AB?style=flat-square&logo=python" />
+  <img alt="License" src="https://img.shields.io/badge/License-Apache--2.0-22D3EE?style=flat-square" />
+  <img alt="Tests" src="https://img.shields.io/badge/Tests-116%20Passing-10B981?style=flat-square" />
+  <img alt="Eval" src="https://img.shields.io/badge/Eval-16%2F16%20PASS-10B981?style=flat-square" />
+  <img alt="Privacy Leaks" src="https://img.shields.io/badge/Privacy%20Leaks-0-10B981?style=flat-square" />
+</p>
 
-### Action Rung Ladder
-- **Rung 0 (OS):** `Get-StartApps` Win32 + UWP/MSIX cache (`%LOCALAPPDATA%\WinSkydive\apps_cache.json`) + `explorer.exe shell:AppsFolder\<AppID>` + Explorer medium-integrity delegation.
-- **Rung 1 (Browser):** Chrome/Edge/Brave Manifest V3 extension (`ws://127.0.0.1:18790`) with Shadow-DOM `#refs` and rich-editor typing (`contenteditable` / Quill).
-- **Rung 2 (UIA3):** Persistent COM `CUIAutomation8` worker (`uia.snapshot` / `uia.act`) with stale/drift guardrails and zero cursor hijacking.
-- **Rung 2.5 (OCR):** Native Windows WinRT `Windows.Media.Ocr` (`ocr.scan` / `ocr.find_text`), `$0` local, Privacy Shield protected.
-- **Rung 3 (Vision):** OpenRouter `qwen/qwen3-vl-8b-instruct` with automatic `gemini-3.8-flash` fallback + DPI-exact `SendInput` (`AGENT_INPUT_TAG = 0x41474E54`).
+---
 
-## Global Hotkeys
-- **`Ctrl+Space`** *(fallback: `Alt+Space` → `Ctrl+Alt+Space`)* — Toggle floating pill
-- **`Ctrl+Shift+Space`** *(fallback: `Alt+Shift+Space`)* — Toggle Voice (`Fast Local` or `Skydive Live`)
-- **`Esc`** — Stop listening / abort active task (armed only while active)
-- **Double `Esc` (≤ 450 ms)** or **mouse nudge (> 12 px)** — Instant physical interrupt & overlay clear
+## Architecture
 
-## Quick Start
-1. **Copy env & add key:**
-   ```powershell
-   Copy-Item .env.example .env
-   # Set GEMINI_API_KEY=... (optional: OPENROUTER_API_KEY=...)
-   ```
-2. **Download CPU voice models (one-time):**
-   ```powershell
-   agent-core\.venv\Scripts\python.exe scripts\download_voice_models.py
-   ```
-3. **Load Chrome Extension:**
-   Open `chrome://extensions` → enable **Developer mode** → **Load unpacked** → select `browser-ext\`.
-4. **Launch WinSkydive (Daily Driver):**
-   - **Desktop shortcut (windowless):** double-click **`WinSkydive`** on your Desktop (re-create anytime via `.\scripts\create_shortcut.ps1`).
-   - **Dev console:** run `.\scripts\dev_up.ps1`.
-   - Clicking **Quit WinSkydive** in the Pill Settings Drawer or Tray icon cleanly stops **both** `WinDriver.exe` and `daemon.py` (`driver.shutdown`).
-5. *(Optional)* **Admin-window control without UAC on boot:**
-   Run `.\scripts\install_elevated_task.ps1` from an Administrator PowerShell prompt. (`ShellLauncher.cs` continues launching user apps as normal medium-integrity.)
+```mermaid
+flowchart LR
+    UI["Sky UI\n(WebView2 Liquid Frosted Glassmorphism\n60 FPS Audio-Reactive Waves)"]
+    WD["WinDriver (.NET 9 WinExe :18789)\nBorderless Capture · COM UIA3 · WinRT OCR\nSendInput (0x41474E54) · OverlayWindow"]
+    AC["agent-core (Python 3.14 asyncio)\nCPU Silero VAD + Moonshine Tiny\nGear 0 LocalRouter · Gear 1 Gemini Live\nGear 2 Speculative Planner + Assessor\nPersistent Async PowerShell · SQLite Memory"]
+    EXT["Chrome MV3 Extension (:18790)\nShadow-DOM #refs · Rich Editors · Privacy Block"]
 
-### Key Defaults (`v2.0.0`)
-- **UI:** Exact Sky is the Limit renderer HTML/CSS/SVG/JS hosted natively in WPF `WebView2CompositionControl` (`https://skyisthelimit.local/index.html`, zero Electron/Node).
-- **Voice:** `VOICE_MODE_DEFAULT=live` + `ALWAYS_LIVE_ON_BOOT=true` — continuous full-duplex `gemini-live-1` audio with Hybrid VAD (`320 ms` pre-roll + instant `audio_stream_end=True`, zero silence bytes sent), `session_resumption`, `context_window_compression`, and pure-numpy 80 Hz high-pass + soft AGC DSP.
-- `GROUNDER_PROVIDER=gemini` (`gemini-3.5-flash-lite` primary, optional NVIDIA fallback with 2-strike `300s` circuit breaker).
-- `GEMINI_PLANNER_MODEL=gemini-3.5-flash-lite` (`~2.0s` structured planning).
+    UI <--> WD
+    WD <--> AC
+    AC <--> EXT
+```
+
+## 5-Control Security & Execution Pipeline
+
+```mermaid
+flowchart LR
+    S["1. Summon Context\n(Zero-Clipboard UIA)"] --> G["2. state_id Guard\n(STALE_STATE Reject)"]
+    G --> A["3. Exact-Call Approval\n(SHA-256 Token + Pointer)"]
+    A --> R["4. in_flight Reconcile\n(Read-Only Check)"]
+    R --> E["5. Evidence Assessor\n(Objective Verification)"]
+```
+
+## Quickstart (Zero-Terminal Launch)
+
+```powershell
+# Launch silently with zero console windows on screen or taskbar
+wscript.exe "scripts\SkyIsTheLimit.vbs"
+
+# Diagnostics & inspection CLI
+agent-core\.venv\Scripts\python.exe agent-core\cli.py --doctor
+agent-core\.venv\Scripts\python.exe agent-core\cli.py --logs --tail 50
+agent-core\.venv\Scripts\python.exe agent-core\cli.py --skills
+agent-core\.venv\Scripts\python.exe agent-core\cli.py --memory
+
+# Build, Test & Eval
+dotnet build win-driver/WinDriver.csproj -c Release
+agent-core\.venv\Scripts\pytest.exe agent-core/tests -q
+agent-core\.venv\Scripts\python.exe scripts\eval_suite.py
+agent-core\.venv\Scripts\python.exe scripts\verify_ui.py
+```
+
+### Packaging
+
+```powershell
+.\scripts\package_release.ps1
+```
+
+## Verified Benchmarks (`v3.3.1`)
+
+| Gate | Result |
+| --- | --- |
+| `dotnet build -c Release` | **0 Warnings, 0 Errors** (`WinExe`) |
+| `pytest agent-core/tests` | **116 passed** |
+| `scripts/eval_suite.py` | **16/16 PASS** |
+| `scripts/verify_ui.py` | **12/12 PASS** (`js_errors=0`, `privacy_leaks=0`) |
+| Legacy name grep check | **0 matches** |
+| Idle GPU VRAM | **0 MB** |
+
+## License & Mandatory Credits
+
+Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+**Copyright 2026 Krish Pandya (`@krish10a`)** — [https://github.com/krish10a/skyisthelimit](https://github.com/krish10a/skyisthelimit).  
+All forks and redistributions must retain the `NOTICE` file and provide visible credit to **Krish Pandya**.
