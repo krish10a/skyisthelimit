@@ -110,3 +110,75 @@ def test_guardrails_exact_token_rejects_mutation():
     tok = g.issue_approval_token("shell_run", {"command": "dir"}, state_id="s1")
     assert g.consume_approval_token(tok, "shell_run", {"command": "del /s"}, state_id="s1") is False
     assert g.consume_approval_token(tok, "shell_run", {"command": "dir"}, state_id="s1") is True
+
+
+def test_planner_speculative_batch_aborts_on_stale_state():
+    from brain.planner_sm import PlannerStateMachine
+    from safety.guardrails import Guardrails
+    wd = MagicMock()
+    wd.capture_wait_settled = AsyncMock(return_value={"settled": True})
+    pm = PlannerStateMachine(Config(), wd, MagicMock(), Guardrails(Config()))
+
+    calls = []
+
+    async def fake_exec(tool, args):
+        calls.append(tool)
+        if len(calls) == 2:
+            return {"ok": False, "error": "STALE_STATE"}
+        return {"ok": True}
+
+    async def _run():
+        res = await pm.execute_speculative_batch(
+            [{"tool": "t1"}, {"tool": "t2"}, {"tool": "t3"}],
+            expected_state_id="st_1",
+            executor=fake_exec,
+        )
+        assert res["ok"] is False
+        assert res["aborted_reason"] == "STALE_STATE"
+        assert calls == ["t1", "t2"]
+        wd.capture_wait_settled.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_planner_in_flight_reconciles_on_transport_error():
+    from brain.planner_sm import PlannerStateMachine
+    from safety.guardrails import Guardrails
+    wd = MagicMock()
+    wd.state_get = AsyncMock(return_value={"state_id": "st_reconciled"})
+    wd.capture_wait_settled = AsyncMock(return_value={"settled": True})
+    pm = PlannerStateMachine(Config(), wd, MagicMock(), Guardrails(Config()))
+
+    async def failing_exec(tool, args):
+        raise ConnectionError("1008 drop")
+
+    async def _run():
+        res = await pm.execute_speculative_batch(
+            [{"tool": "shell_start", "args": {"command": "echo hi"}}],
+            expected_state_id="st_1",
+            executor=failing_exec,
+        )
+        assert res["ok"] is False
+        assert res["aborted_reason"] == "TRANSPORT_UNCERTAIN"
+        wd.state_get.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_daemon_local_voice_fallback_and_edge_glow():
+    cfg = Config(wake_word_enabled=False)
+    hub = AgentHub(cfg, cli_confirm_fallback=False)
+    hub.windriver = MagicMock()
+    hub.windriver.is_connected = True
+    hub.windriver.overlay_edge_glow = AsyncMock()
+    hub.tool_executor.execute = AsyncMock(return_value={"ok": True, "result": {"status": "focused"}})
+
+    async def _run():
+        res = await hub.handle_local_voice_fallback("open notepad")
+        assert res["ok"] is True
+        hub.edge_glow = True
+        await hub._safe_edge_glow(True)
+        await hub._safe_edge_glow(False)
+        assert hub.windriver.overlay_edge_glow.await_count == 2
+
+    asyncio.run(_run())

@@ -283,6 +283,10 @@ class AgentHub:
             self._touch_activity()
 
             # 1. Play cached local "Yes, sir." immediately (< 10 ms, $0 tokens)
+            summon_ctx = getattr(self, "_last_summon_context", None)
+            self._last_summon_context = None
+            if summon_ctx and not summon_ctx.get("redacted"):
+                trace_event("daemon", "summon_context_consumed", data={"process": summon_ctx.get("process", "")})
             pcm = self.wake_ack.get_pcm_bytes()
             if pcm:
                 self.audio.start(self._loop)
@@ -570,6 +574,23 @@ class AgentHub:
             await self.windriver.overlay_clear()
         except Exception:
             pass
+
+    async def _safe_edge_glow(self, active: bool) -> None:
+        if not self.windriver.is_connected or not getattr(self, "edge_glow", True):
+            return
+        try:
+            await self.windriver.overlay_edge_glow(active)
+        except Exception:
+            pass
+
+    async def handle_local_voice_fallback(self, text: str) -> dict[str, Any]:
+        """Fallback path when Gemini Live trips 1011 quota circuit breaker."""
+        local = self.router.route(text)
+        if local is not None:
+            res = await self.tool_executor.execute(local.tool, local.args)
+            trace_event("voice", "local_fallback_gear0", data={"tool": local.tool, "ok": res.get("ok")})
+            return res
+        return {"ok": False, "error": "LOCAL_FALLBACK_NO_ROUTE", "text": text}
 
     async def _safe_grace_window(self, duration_ms: int = 1000) -> None:
         if not self.windriver.is_connected:

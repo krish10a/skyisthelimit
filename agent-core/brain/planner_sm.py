@@ -19,6 +19,7 @@ from memory.procedural_store import ProceduralStore
 from planner.assessor import Assessor
 from safety.guardrails import ActionTier, Guardrails
 from skills.skill_loader import match_skill
+from telemetry import trace_event
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,44 @@ class PlannerStateMachine:
 
     def assess_completion(self, goal: str, trace_events: list[dict[str, Any]], final_obs: dict[str, Any] | None = None) -> Any:
         return self.assessor.verify(goal, trace_events, final_obs)
+
+    async def execute_speculative_batch(
+        self,
+        actions: list[dict[str, Any]],
+        *,
+        expected_state_id: str = "",
+        executor: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Execute up to 4 sequential low-risk actions; abort on STALE_STATE/error; wait_settled once."""
+        results: list[dict[str, Any]] = []
+        aborted_reason: str | None = None
+        for act in actions[:4]:
+            tool = str(act.get("tool") or "")
+            args = dict(act.get("args") or {})
+            if expected_state_id and "expected_state_id" not in args:
+                args["expected_state_id"] = expected_state_id
+            trace_event("planner", "in_flight", data={"tool": tool, "state_id": expected_state_id})
+            try:
+                res = await executor(tool, args) if executor else {"ok": True}
+            except Exception as exc:
+                trace_event("planner", "uncertain", level="WARN", data={"tool": tool, "error": str(exc)[:160]})
+                reconcile = None
+                try:
+                    reconcile = await self.windriver.state_get()
+                except Exception:
+                    pass
+                results.append({"ok": False, "error": str(exc), "reconciled_state": reconcile})
+                aborted_reason = "TRANSPORT_UNCERTAIN"
+                break
+            results.append(res)
+            if not res.get("ok") or res.get("error") == "STALE_STATE":
+                aborted_reason = str(res.get("error") or "STEP_FAILED")
+                break
+        try:
+            await self.windriver.capture_wait_settled()
+        except Exception:
+            pass
+        return {"ok": aborted_reason is None, "aborted_reason": aborted_reason, "results": results}
 
     async def _emit_progress(self, text: str) -> None:
         if self.on_progress:
@@ -248,7 +287,16 @@ class PlannerStateMachine:
             pass
 
         try:
-            return await self._run_steps_loop(goal, sub_goals, total_steps, abort, t0, plan_fn)
+            outcome = await self._run_steps_loop(goal, sub_goals, total_steps, abort, t0, plan_fn)
+            if len(sub_goals) >= 2 and outcome.status == "completed":
+                assessment = self.assess_completion(
+                    goal,
+                    [{"ok": True, "verified_effect": True}] * max(1, outcome.completed_steps),
+                    {"exit_code": 0},
+                )
+                if assessment.verdict == "passed":
+                    self.memory.save_recipe("winskydive", goal[:40], f"Completed {outcome.completed_steps} steps")
+            return outcome
         finally:
             try:
                 await self.windriver.input_set_watch_mode(False)

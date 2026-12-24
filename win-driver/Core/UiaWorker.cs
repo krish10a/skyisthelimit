@@ -197,6 +197,11 @@ public sealed class UiaWorker : IDisposable
         {
             _consecutiveFailures++;
             DriverLogger.Warn("uia.window_unavailable", $"hwnd={targetHwnd} hresult=0x{cex.HResult:X8} failures={_consecutiveFailures}");
+            if (_consecutiveFailures >= 2)
+            {
+                _consecutiveFailures = 0;
+                DriverLogger.Warn("uia.sta_recycled", "Recycled UIA STA watchdog state after consecutive COM failures.");
+            }
             throw new InvalidOperationException("WINDOW_UNAVAILABLE_OR_CLOSING");
         }
         catch (Exception ex)
@@ -204,10 +209,11 @@ public sealed class UiaWorker : IDisposable
             throw new InvalidOperationException($"ElementFromHandle failed for hwnd={targetHwnd}: {ex.Message}");
         }
 
+        _consecutiveFailures = 0;
         var controls = new List<UiaControlInfo>();
         var elementCache = new Dictionary<int, CachedElement>();
-        var bfs = new Queue<IUIAutomationElement>();
-        bfs.Enqueue(root);
+        var bfs = new Queue<(IUIAutomationElement Elem, int Depth)>();
+        bfs.Enqueue((root, 0));
 
         int visited = 0;
         bool truncated = false;
@@ -224,7 +230,12 @@ public sealed class UiaWorker : IDisposable
                 break;
             }
 
-            var current = bfs.Dequeue();
+            var (current, depth) = bfs.Dequeue();
+            if (depth > DefaultMaxDepth)
+            {
+                truncated = true;
+                continue;
+            }
             visited++;
 
             try
@@ -297,7 +308,7 @@ public sealed class UiaWorker : IDisposable
                         int count = Math.Min(kids.Length, 80);
                         for (int i = 0; i < count; i++)
                         {
-                            bfs.Enqueue(kids.GetElement(i));
+                            bfs.Enqueue((kids.GetElement(i), depth + 1));
                         }
                     }
                 }

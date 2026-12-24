@@ -241,6 +241,9 @@
         case "result":
           post("ui.result", { id: args[0], value: args[1], error: args[2] });
           break;
+        case "memory.clear":
+          post("memory.clear", args[0] || {});
+          break;
         case "audio":
           // Audio capture runs natively in agent-core (faster & zero browser echo).
           break;
