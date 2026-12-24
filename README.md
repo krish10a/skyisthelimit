@@ -26,7 +26,7 @@
   <img alt="License Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-0F172A?style=flat-square&color=0891B2" />
   <img alt="Tests 116 passed" src="https://img.shields.io/badge/Tests-116%20passing-0F172A?style=flat-square&color=059669" />
   <img alt="Eval 16/16" src="https://img.shields.io/badge/Eval-16%2F16%20PASS-0F172A?style=flat-square&color=059669" />
-  <img alt="Idle VRAM 0 MB" src="https://img.shields.io/badge/Idle%20VRAM-0%20MB-0F172A?style=flat-square&color=0891B2" />
+  <img alt="Lazy SoM 0 MB idle" src="https://img.shields.io/badge/Lazy%20SoM-0%20MB%20idle%20model%20alloc-0F172A?style=flat-square&color=0891B2" />
 </p>
 
 <p align="center">
@@ -41,7 +41,7 @@ Most AI assistants live inside a browser tab and struggle with real desktop soft
 
 - **Zero terminal clutter:** Runs as a windowless desktop app (`WinExe` + `pythonw.exe`).
 - **Real OS control:** Native COM UIA3, WinRT OCR, DPI-exact `SendInput` tagged `0x41474E54`, and direct `ms-settings:*` navigation.
-- **CPU-first voice & audio:** Local `Silero VAD` + `sherpa-onnx` Moonshine Tiny wake standby (`"Hey Sky"`) and 60 FPS 8-band FFT waveforms with **0 MB idle GPU VRAM**.
+- **CPU-first voice & audio:** Local `Silero VAD` + `sherpa-onnx` Moonshine Tiny wake standby (`"Hey Sky"`) and 60 FPS 8-band FFT waveforms. Lazy SoM Grounder — 0 MB idle model allocation.
 - **Safety before side effects:** Five runtime controls spanning summon context, `state_id` freshness, single-use approval tokens, `in_flight` reconciliation, and evidence-gated verification.
 
 ---
@@ -195,7 +195,7 @@ Automated checks executed on Windows 11 (16 GB RAM, RTX 2050 4 GB VRAM):
 | `pytest agent-core/tests -q` | **116 passed** | Automated unit & runtime wiring suite |
 | `scripts/eval_suite.py` | **16/16 PASS** | Deterministic offline subsystem evaluation |
 | `scripts/verify_ui.py` | **12/12 PASS** | `js_errors=0`, `privacy_leaks=0`, `ui_audio_level_spam=0` |
-| Idle GPU VRAM | **0 MB** | CPU-only VAD, STT, and audio metering |
+| Lazy SoM Grounder | **0 MB idle model allocation** | Disabled by default; CPU-only VAD, STT, and audio metering |
 
 *Real-world cloud voice latency depends on network conditions and active Gemini API quota.*
 
